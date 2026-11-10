@@ -22,7 +22,8 @@ Discord usernames may contain characters not valid in IRC nicks. Sanitization ru
 1. Replace any character not in `[A-Za-z0-9_\-\[\]\\^{}|`]` with `_`.
 2. If the result starts with a digit or `-`, prefix with `d`. UnrealIRCd rejects a nick that starts with either one, and it kills the UID ([research/unrealircd-nick-rules.md](../../research/unrealircd-nick-rules.md)).
 3. Truncate to 30 characters.
-4. If the sanitized nick collides with an existing IRC nick (pseudoclient or external IRC user), apply the following fallback chain in order, stopping at the first non-colliding result:
+4. If the result is `irc` or `ircd` in any case, append `_`. UnrealIRCd keeps these nicks for itself and kills a UID that uses one (same reference).
+5. If the sanitized nick collides with an existing IRC nick (pseudoclient or external IRC user), apply the following fallback chain in order, stopping at the first non-colliding result:
    - Append `_` and retry, up to 3 times (e.g. `alice_`, `alice__`, `alice___`).
    - Truncate the sanitized nick as needed and append the last 8 hex digits of the Discord user ID (e.g. `alicea1b2c3d4`).
    - **Final fallback**: try `d` + the 6-character unique portion of the pseudoclient's UID (e.g. UID `0D0ABCXYZ` → nick `dABCXYZ`). Because an external IRC user could choose that nick, check against known nicks and append an incrementing numeric suffix if it collides.

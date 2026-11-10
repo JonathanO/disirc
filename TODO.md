@@ -57,12 +57,17 @@ fix needs a failing Hegel property first, then a unit test, then the fix:
     literal) and runs after code-span protection
   - removed PUA sentinels in `discord_to_irc.rs` (literal PUA characters in
     user text are preserved)
-  - `sanitize_nick` prefixes leading `-` with `d`
+  - `sanitize_nick` prefixes leading `-` with `d` and appends `_` to the
+    reserved nicks `irc` and `ircd` in any case
   - `resolve_nick` checks the UID fallback against known nicks
   - webhook-failure fallback truncates after `**[nick]** ` prefix and ZWSP
     suppression so Discord never receives >2000 characters
   - webhook, plain, and DM send paths set `allowed_mentions` to
     `parse: ["users"]` (blocking role pings while allowing `<@user_id>` pings)
+- [ ] `disirc` ignores a `KILL` whose target is a nick. UnrealIRCd sends
+      `KILL <nick> :Bad nick` when it rejects the nick in our `UID`, and
+      `translate_inbound` reads the target as a UID, so the bridge keeps a
+      pseudoclient that the server does not know.
 - [ ] New property tests: `parse`/`to_wire` for all 20 `IrcCommand` variants,
       `translate_outbound`/`translate_inbound` mirror, `LineReader` model,
       `diff_bridges` algebra, `webhook_id_from_url` hosts, idle timeouts,

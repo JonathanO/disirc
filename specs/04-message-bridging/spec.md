@@ -55,7 +55,8 @@ If the channel has a `webhook_url` configured:
 
 If no webhook is configured, or webhook execution fails:
 - Format as `**[nick]** message text` and send via `channel.send()`.
-- Pass `allowed_mentions: { "parse": ["users"] }` and insert a zero-width space (`U+200B`) after `@` in `@everyone` and `@here` before truncating to 2,000 characters.
+- Pass `allowed_mentions: { "parse": ["users"] }` and insert a zero-width space (`U+200B`) after `@` in `@everyone` and `@here`.
+- Then truncate the result to Discord's 2000-character limit (see `05-formatting.md`). The prefix and each zero-width space add characters, so text that fit before can be too long now. Discord DMs use the same last step.
 
 ### IRC event types
 

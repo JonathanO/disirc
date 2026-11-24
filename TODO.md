@@ -171,7 +171,9 @@ mutants spec 02 had documented as equivalent.
       ignores seven of them; remove those ignores in the same change.
       serenity will not bump tungstenite on 0.12, because its errors are
       public API (serenity PR #3599). The `next` branch already uses
-      tokio-tungstenite 0.28. Expect API changes.
+      tokio-tungstenite 0.28. Expect API changes. The `next` branch also
+      uses `jiff` for `Timestamp`; remove `message_time` in
+      `src/discord/handler.rs` in the same change.
 - [ ] Remove the `deny.toml` ignore for RUSTSEC-2026-0440 when
       testcontainers no longer uses `astral-tokio-tar`. That crate is
       unmaintained. testcontainers 0.28.0 (the newest on 2026-11-10)

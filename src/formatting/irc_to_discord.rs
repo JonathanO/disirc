@@ -12,13 +12,82 @@ use super::{
 // Control character handling
 // ---------------------------------------------------------------------------
 
-/// Represents a styled span of IRC text.
+/// Active IRC style toggles.
 #[derive(Debug, Clone, Default)]
 struct IrcStyle {
     bold: bool,
     italic: bool,
+    reverse: bool,
     underline: bool,
     strikethrough: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StyleKind {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+}
+
+impl StyleKind {
+    const ALL: [Self; 4] = [
+        Self::Bold,
+        Self::Italic,
+        Self::Underline,
+        Self::Strikethrough,
+    ];
+
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Bold => "**",
+            Self::Italic => "*",
+            Self::Underline => "__",
+            Self::Strikethrough => "~~",
+        }
+    }
+
+    fn is_star(self) -> bool {
+        matches!(self, Self::Bold | Self::Italic)
+    }
+
+    fn is_active(self, style: &IrcStyle) -> bool {
+        match self {
+            Self::Bold => style.bold,
+            Self::Italic => style.italic || style.reverse,
+            Self::Underline => style.underline,
+            Self::Strikethrough => style.strikethrough,
+        }
+    }
+}
+
+/// Synchronize the currently open Discord markdown stack to match `desired`
+/// before emitting text.
+fn sync_styles(result: &mut String, open_stack: &mut Vec<StyleKind>, desired: &IrcStyle) {
+    // Close from the top of the stack down to the deepest style that turned off.
+    let mut just_closed_star = false;
+    if let Some(first_off) = open_stack.iter().position(|s| !s.is_active(desired)) {
+        for kind in open_stack.drain(first_off..).rev() {
+            result.push_str(kind.marker());
+            if kind.is_star() {
+                just_closed_star = true;
+            }
+        }
+    }
+
+    // Open any styles active in `desired` that are not yet on the stack.
+    for kind in StyleKind::ALL {
+        if kind.is_active(desired) && !open_stack.contains(&kind) {
+            if just_closed_star && kind.is_star() {
+                // Separate immediately-closed `*`/`**` from newly-opened `*`/`**`
+                // so Discord does not misparse the merged asterisk run.
+                result.push('\u{200B}');
+                just_closed_star = false;
+            }
+            result.push_str(kind.marker());
+            open_stack.push(kind);
+        }
+    }
 }
 
 /// Parse IRC formatted text into styled spans, then emit Discord markdown.
@@ -26,105 +95,61 @@ struct IrcStyle {
 pub(crate) fn irc_to_discord_formatting(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut style = IrcStyle::default();
-    let mut current_text = String::new();
+    let mut open_stack: Vec<StyleKind> = Vec::new();
     let mut chars = text.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match ch {
-            IRC_BOLD => {
-                flush_span(&mut result, &style, &current_text);
-                current_text.clear();
-                style.bold = !style.bold;
-            }
-            IRC_ITALIC | IRC_REVERSE => {
-                // Spec: reverse is treated as italic for best-effort rendering
-                flush_span(&mut result, &style, &current_text);
-                current_text.clear();
-                style.italic = !style.italic;
-            }
-            IRC_UNDERLINE => {
-                flush_span(&mut result, &style, &current_text);
-                current_text.clear();
-                style.underline = !style.underline;
-            }
-            IRC_STRIKETHROUGH => {
-                flush_span(&mut result, &style, &current_text);
-                current_text.clear();
-                style.strikethrough = !style.strikethrough;
-            }
+            IRC_BOLD => style.bold = !style.bold,
+            IRC_ITALIC => style.italic = !style.italic,
+            IRC_REVERSE => style.reverse = !style.reverse,
+            IRC_UNDERLINE => style.underline = !style.underline,
+            IRC_STRIKETHROUGH => style.strikethrough = !style.strikethrough,
             IRC_COLOR => {
-                // Strip color codes: \x03[N[,M]]
-                // Consume up to 2 digits for foreground
-                consume_color_digits(&mut chars);
-                if chars.peek() == Some(&',') {
-                    chars.next();
-                    consume_color_digits(&mut chars);
+                // Strip color codes: \x03[FG[,BG]] where BG is only consumed
+                // when FG digits were present and ',' is followed by a digit.
+                let fg_digits = consume_color_digits(&mut chars);
+                if fg_digits > 0 {
+                    let mut lookahead = chars.clone();
+                    if lookahead.next() == Some(',')
+                        && lookahead.peek().is_some_and(char::is_ascii_digit)
+                    {
+                        chars.next(); // consume ','
+                        consume_color_digits(&mut chars);
+                    }
                 }
             }
-            IRC_RESET => {
-                flush_span(&mut result, &style, &current_text);
-                current_text.clear();
-                style = IrcStyle::default();
-            }
+            IRC_RESET => style = IrcStyle::default(),
             c if c.is_control() => {
                 // Strip remaining Unicode Cc (control) characters
             }
             _ => {
-                current_text.push(ch);
+                sync_styles(&mut result, &mut open_stack, &style);
+                result.push(ch);
             }
         }
     }
 
-    flush_span(&mut result, &style, &current_text);
+    // Close all open styles in reverse (LIFO) order.
+    while let Some(kind) = open_stack.pop() {
+        result.push_str(kind.marker());
+    }
+
     result
 }
 
-/// Consume up to 2 color digits from the iterator.
-fn consume_color_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+/// Consume up to 2 ASCII color digits from the iterator and return the count.
+fn consume_color_digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> usize {
+    let mut count = 0;
     for _ in 0..2 {
         if chars.peek().is_some_and(char::is_ascii_digit) {
             chars.next();
+            count += 1;
         } else {
             break;
         }
     }
-}
-
-/// Flush a styled span into the result as Discord markdown.
-fn flush_span(result: &mut String, style: &IrcStyle, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-
-    // Apply formatting markers in a consistent order
-    if style.bold {
-        result.push_str("**");
-    }
-    if style.italic {
-        result.push('*');
-    }
-    if style.underline {
-        result.push_str("__");
-    }
-    if style.strikethrough {
-        result.push_str("~~");
-    }
-
-    result.push_str(text);
-
-    // Close in reverse order
-    if style.strikethrough {
-        result.push_str("~~");
-    }
-    if style.underline {
-        result.push_str("__");
-    }
-    if style.italic {
-        result.push('*');
-    }
-    if style.bold {
-        result.push_str("**");
-    }
+    count
 }
 
 // ---------------------------------------------------------------------------
@@ -137,6 +162,13 @@ pub(crate) trait IrcMentionResolver {
     fn resolve_nick(&self, nick: &str) -> Option<String>;
 }
 
+/// Returns `true` for characters that can legally start an IRC nick in an
+/// `@nick` mention (letters, digits, or IRC special characters other than `-`,
+/// `]`, `}`).
+fn is_mention_nick_start(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '[' | '{' | '^' | '`' | '\\' | '|')
+}
+
 /// Convert `@nick` in IRC text to Discord `<@user_id>` mentions.
 #[must_use]
 pub(crate) fn convert_irc_mentions(text: &str, resolver: &dyn IrcMentionResolver) -> String {
@@ -147,31 +179,51 @@ pub(crate) fn convert_irc_mentions(text: &str, resolver: &dyn IrcMentionResolver
     while let Some((i, ch)) = chars.next() {
         if ch == '@'
             && is_mention_boundary(prev_char)
-            && let Some(&(nick_start, _)) = chars.peek()
-            && text[nick_start..].starts_with(|c: char| c.is_ascii_alphanumeric())
+            && let Some(&(nick_start, next_ch)) = chars.peek()
+            && is_mention_nick_start(next_ch)
         {
-            // Scan valid nick characters directly in the source text.
             let nick_end = text[nick_start..]
                 .find(|c: char| !crate::pseudoclients::is_valid_nick_char(c))
                 .map_or(text.len(), |pos| nick_start + pos);
-            let nick = &text[nick_start..nick_end];
-            if let Some(user_id) = resolver.resolve_nick(nick) {
+            let full_nick = &text[nick_start..nick_end];
+
+            // Try the full nick first; if unmatched, peel trailing closing
+            // delimiters (`]`, `}`, `_`, `` ` ``) so `[@alice]`, `{@alice}`,
+            // and `__@alice__` still resolve.
+            let mut matched: Option<(String, usize)> =
+                resolver.resolve_nick(full_nick).map(|id| (id, nick_end));
+            if matched.is_none() {
+                let mut candidate = full_nick;
+                while let Some(stripped) = candidate.strip_suffix([']', '}', '_', '`']) {
+                    candidate = stripped;
+                    if candidate.is_empty() {
+                        break;
+                    }
+                    if let Some(id) = resolver.resolve_nick(candidate) {
+                        matched = Some((id, nick_start + candidate.len()));
+                        break;
+                    }
+                }
+            }
+
+            let consume_to = if let Some((user_id, match_end)) = matched {
                 write!(result, "<@{user_id}>").unwrap();
+                match_end
             } else {
                 result.push_str(&text[i..nick_end]);
-            }
-            // Advance the iterator past the nick.
+                nick_end
+            };
+
+            prev_char = text[..consume_to].chars().next_back();
             while let Some(&(j, _)) = chars.peek() {
-                if j >= nick_end {
+                if j >= consume_to {
                     break;
                 }
                 chars.next();
             }
-        } else if ch == '@' {
-            result.push('@');
-        } else {
-            result.push(ch);
+            continue;
         }
+        result.push(ch);
         prev_char = Some(ch);
     }
 
@@ -180,24 +232,35 @@ pub(crate) fn convert_irc_mentions(text: &str, resolver: &dyn IrcMentionResolver
 
 /// Check if the character before `@` is a valid mention boundary.
 ///
-/// Mentions are only recognized at the start of text, after whitespace,
-/// or after opening punctuation — matching the convention used by GitHub,
-/// Twitter, and other systems.  Mid-word `@` (e.g. `email@host`,
-/// `@_@alice`, `@@nick`) does not start a mention.
+/// Mentions are recognized at start of text, after whitespace, after opening
+/// punctuation (excluding `<`, which would double-wrap `<@nick>`), or after
+/// IRC/Discord formatting markers.
 fn is_mention_boundary(prev: Option<char>) -> bool {
     match prev {
-        None => true, // start of text
-        Some(c) => c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '<' | '{'),
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '(' | '['
+                        | '"'
+                        | '\''
+                        | '{'
+                        | '*'
+                        | '~'
+                        | IRC_BOLD
+                        | IRC_ITALIC
+                        | IRC_UNDERLINE
+                        | IRC_STRIKETHROUGH
+                        | IRC_REVERSE
+                        | IRC_RESET
+                )
+        }
     }
 }
 
 /// Convert a leading `nick: ` at the start of an IRC message into a Discord
 /// `<@user_id>` mention.
-///
-/// IRC users conventionally address messages as `nick: message`.  This function
-/// matches the first token (before `: `) case-insensitively against Discord
-/// members via the resolver.  Only the very start of the message is checked —
-/// no leading whitespace or mid-sentence patterns.
 ///
 /// If no match is found, the text is returned unchanged.
 #[must_use]
@@ -208,10 +271,7 @@ pub(crate) fn convert_nick_colon_mention(text: &str, resolver: &dyn IrcMentionRe
 
     let nick = &text[..pos];
 
-    // The nick must be non-empty and contain only valid IRC nick characters.
-    // `chars().all()` is vacuously true for empty strings, but an empty nick
-    // won't match any resolver, so no separate `is_empty()` guard is needed.
-    if !nick.chars().all(crate::pseudoclients::is_valid_nick_char) {
+    if nick.is_empty() || !nick.chars().all(crate::pseudoclients::is_valid_nick_char) {
         return text.to_string();
     }
 
@@ -266,7 +326,7 @@ const TRUNCATION_SUFFIX: &str = "\u{2026} [truncated]";
 pub(crate) fn truncate_for_discord(text: &str) -> Cow<'_, str> {
     use unicode_segmentation::UnicodeSegmentation;
 
-    if text.chars().count() <= DISCORD_MAX_CHARS {
+    if text.len() <= DISCORD_MAX_CHARS || text.chars().count() <= DISCORD_MAX_CHARS {
         return Cow::Borrowed(text);
     }
 
@@ -286,13 +346,21 @@ pub(crate) fn truncate_for_discord(text: &str) -> Cow<'_, str> {
         byte_pos = offset + g.len();
     }
 
-    // Try to split at the last space before the grapheme cutoff (ASCII
-    // space is always its own grapheme, so byte_pos aligns with a
-    // grapheme boundary either way).
-    let truncated = &text[..byte_pos];
-    let split_at = truncated.rfind(' ').unwrap_or(byte_pos);
+    // If `byte_pos` already sits right before a standalone ASCII space, keep
+    // the full prefix; otherwise split at the last standalone space after byte 0.
+    let split_at = if text[byte_pos..].graphemes(true).next() == Some(" ") {
+        byte_pos
+    } else {
+        text[..byte_pos]
+            .grapheme_indices(true)
+            .filter(|&(idx, g)| idx > 0 && g == " ")
+            .map(|(idx, _)| idx)
+            .next_back()
+            .unwrap_or(byte_pos)
+    };
 
-    let mut result = text[..split_at].to_string();
+    let mut result = String::with_capacity(split_at + TRUNCATION_SUFFIX.len());
+    result.push_str(&text[..split_at]);
     result.push_str(TRUNCATION_SUFFIX);
     Cow::Owned(result)
 }
@@ -385,7 +453,13 @@ mod tests {
     fn irc_nested_bold_italic() {
         let input = "\x02bold \x1dand italic\x1d only bold\x02";
         let result = irc_to_discord_formatting(input);
-        assert_eq!(result, "**bold *****and italic***** only bold**");
+        assert_eq!(result, "**bold *and italic* only bold**");
+    }
+
+    #[test]
+    fn irc_adjacent_italic_and_bold_avoid_colliding_stars() {
+        let input = "\x1ditalic\x1d\x02bold\x02";
+        assert_eq!(irc_to_discord_formatting(input), "*italic*\u{200B}**bold**");
     }
 
     #[test]
@@ -535,9 +609,9 @@ mod tests {
 
     #[test]
     fn irc_mention_nick_only_special_chars() {
-        // _ is not alphanumeric, so @_ should be bare @ followed by _
-        let r = convert_irc_mentions("@_test end", &MatchAllIrcResolver);
-        assert_eq!(r, "@_test end");
+        // Leading `-` is not a legal IRC nick start, so @-test stays literal.
+        let r = convert_irc_mentions("@-test end", &MatchAllIrcResolver);
+        assert_eq!(r, "@-test end");
     }
 
     // -- Ping-fix ------------------------------------------------------------
@@ -903,5 +977,102 @@ mod tests {
             convert_nick_colon_mention("https://example.com", &r),
             "https://example.com"
         );
+    }
+
+    #[test]
+    fn nick_colon_empty_nick_never_queries_resolver() {
+        assert_eq!(
+            convert_nick_colon_mention(": hello", &MatchAllIrcResolver),
+            ": hello"
+        );
+    }
+
+    #[test]
+    fn color_stripper_preserves_commas_after_reset_or_no_bg_digits() {
+        assert_eq!(
+            irc_to_discord_formatting("\x034red\x03, normal"),
+            "red, normal"
+        );
+        assert_eq!(irc_to_discord_formatting("\x034red\x03,123"), "red,123");
+        assert_eq!(irc_to_discord_formatting("\x034, hello"), ", hello");
+        assert_eq!(irc_to_discord_formatting("\x034,12hello"), "hello");
+    }
+
+    #[test]
+    fn reverse_overlapping_italic_does_not_cancel_italic() {
+        assert_eq!(
+            irc_to_discord_formatting("\x1ditalic \x16reverse\x16 italic\x1d"),
+            "*italic reverse italic*"
+        );
+    }
+
+    #[test]
+    fn irc_mentions_leading_underscore_brackets_and_angle_brackets() {
+        struct SpecialResolver;
+        impl IrcMentionResolver for SpecialResolver {
+            fn resolve_nick(&self, nick: &str) -> Option<String> {
+                match nick.to_lowercase().as_str() {
+                    "alice" => Some("111".to_string()),
+                    "_alice" => Some("222".to_string()),
+                    "[bot]" => Some("333".to_string()),
+                    _ => None,
+                }
+            }
+        }
+
+        assert_eq!(
+            convert_irc_mentions("hi @_alice and @[bot]", &SpecialResolver),
+            "hi <@222> and <@333>"
+        );
+        assert_eq!(
+            convert_irc_mentions("[@alice] {@alice}", &SpecialResolver),
+            "[<@111>] {<@111>}"
+        );
+        assert_eq!(
+            convert_irc_mentions("<@alice>", &SpecialResolver),
+            "<@alice>"
+        );
+    }
+
+    #[test]
+    fn truncate_for_discord_leading_space_and_exact_word_boundary() {
+        let leading = format!(" {}", "a".repeat(2000));
+        let out = truncate_for_discord(&leading);
+        assert!(out.chars().count() <= DISCORD_MAX_CHARS);
+        assert!(
+            out.len() > TRUNCATION_SUFFIX.len() + 100,
+            "leading space must not drop all content: {out:?}"
+        );
+
+        let exact = format!("hi {} {}", "a".repeat(1984), "b".repeat(50));
+        let out2 = truncate_for_discord(&exact);
+        assert!(out2.chars().count() <= DISCORD_MAX_CHARS);
+        assert!(
+            out2.contains(&"a".repeat(100)),
+            "exact word boundary at limit must keep the word: {out2:?}"
+        );
+    }
+
+    #[test]
+    fn irc_underline_followed_by_strikethrough_inserts_no_zwsp() {
+        assert_eq!(
+            irc_to_discord_formatting("\x1fa\x1f\x1eb\x1e"),
+            "__a__~~b~~"
+        );
+    }
+
+    #[test]
+    fn truncate_multibyte_under_char_limit_over_byte_limit_is_borrowed() {
+        // 1500 '€' chars = 4500 bytes (> 2000 bytes) but only 1500 chars (<= 2000 chars).
+        let text = "€".repeat(1500);
+        let out = truncate_for_discord(&text);
+        assert_eq!(out.as_ref(), text);
+    }
+
+    #[test]
+    fn truncate_splits_at_interior_word_boundary_when_word_crosses_limit() {
+        let text = format!("hello {}", "x".repeat(2000));
+        let out = truncate_for_discord(&text);
+        assert_eq!(out.as_ref(), format!("hello{TRUNCATION_SUFFIX}"));
     }
 }

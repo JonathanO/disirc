@@ -3,6 +3,7 @@
 //! Uses a separate test bot (not the bridge bot) to send messages into
 //! Discord channels and poll for messages that arrive via the bridge.
 
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 use serde::Deserialize;
 use std::time::Duration;
 
@@ -30,18 +31,24 @@ pub struct DiscordAuthor {
 /// to send and poll messages. Does not use the Gateway.
 pub struct DiscordTestClient {
     http: reqwest::Client,
-    token: String,
     channel_id: u64,
 }
 
 impl DiscordTestClient {
     /// Create a new client for the given channel.
     pub fn new(token: &str, channel_id: u64) -> Self {
-        Self {
-            http: reqwest::Client::new(),
-            token: token.to_string(),
-            channel_id,
-        }
+        let mut headers = HeaderMap::new();
+        let auth = HeaderValue::from_str(&format!("Bot {token}"))
+            .expect("Discord test bot token contains invalid header characters");
+        headers.insert(AUTHORIZATION, auth);
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .default_headers(headers)
+            .build()
+            .expect("failed to build reqwest client");
+
+        Self { http, channel_id }
     }
 
     /// Send a message to the channel and return the created message.
@@ -50,7 +57,6 @@ impl DiscordTestClient {
         let resp = self
             .http
             .post(&url)
-            .header("Authorization", format!("Bot {}", self.token))
             .json(&serde_json::json!({ "content": content }))
             .send()
             .await
@@ -83,16 +89,20 @@ impl DiscordTestClient {
             let resp = self
                 .http
                 .get(&url)
-                .header("Authorization", format!("Bot {}", self.token))
                 .send()
                 .await
                 .expect("failed to poll Discord messages");
 
-            if resp.status().is_success() {
-                let messages: Vec<DiscordMessage> = resp.json().await.unwrap_or_default();
-                if let Some(m) = messages.into_iter().find(|m| m.content.contains(needle)) {
-                    return m;
-                }
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            assert!(
+                status.is_success(),
+                "Discord poll_messages_containing failed ({status}): {body}"
+            );
+            let messages: Vec<DiscordMessage> =
+                serde_json::from_str(&body).expect("failed to parse Discord messages response");
+            if let Some(m) = messages.into_iter().find(|m| m.content.contains(needle)) {
+                return m;
             }
 
             assert!(
@@ -112,7 +122,6 @@ impl DiscordTestClient {
         let resp = self
             .http
             .post(&url)
-            .header("Authorization", format!("Bot {}", self.token))
             .json(&serde_json::json!({ "recipient_id": recipient_id }))
             .send()
             .await
@@ -137,7 +146,6 @@ impl DiscordTestClient {
         let resp = self
             .http
             .post(&msg_url)
-            .header("Authorization", format!("Bot {}", self.token))
             .json(&serde_json::json!({ "content": content }))
             .send()
             .await
@@ -152,12 +160,14 @@ impl DiscordTestClient {
         serde_json::from_str(&body).expect("failed to parse DM message response")
     }
 
-    /// Poll a DM channel with a user for a message containing `needle`.
-    /// Opens the DM channel, fetches recent messages, returns the first match.
+    /// Poll a DM channel with a user for a message containing `needle` after
+    /// `after_id`. Opens the DM channel, fetches recent messages, and returns
+    /// the first match.
     #[allow(dead_code)] // Kept for future L4 DM tests with a human user.
     pub async fn poll_dm_containing(
         &self,
         recipient_id: &str,
+        after_id: &str,
         needle: &str,
         timeout: Duration,
     ) -> DiscordMessage {
@@ -166,34 +176,47 @@ impl DiscordTestClient {
         let resp = self
             .http
             .post(&url)
-            .header("Authorization", format!("Bot {}", self.token))
             .json(&serde_json::json!({ "recipient_id": recipient_id }))
             .send()
             .await
             .expect("failed to create DM channel for polling");
 
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        assert!(
+            status.is_success(),
+            "Discord create DM channel failed ({status}): {body}"
+        );
+
         #[derive(Deserialize)]
         struct DmChannel {
             id: String,
         }
-        let dm: DmChannel = resp.json().await.expect("failed to parse DM channel");
+        let dm: DmChannel = serde_json::from_str(&body).expect("failed to parse DM channel");
 
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
-            let msg_url = format!("{DISCORD_API}/channels/{}/messages?limit=10", dm.id);
+            let msg_url = format!(
+                "{DISCORD_API}/channels/{}/messages?limit=10&after={after_id}",
+                dm.id
+            );
             let resp = self
                 .http
                 .get(&msg_url)
-                .header("Authorization", format!("Bot {}", self.token))
                 .send()
                 .await
                 .expect("failed to poll DM messages");
 
-            if resp.status().is_success() {
-                let messages: Vec<DiscordMessage> = resp.json().await.unwrap_or_default();
-                if let Some(m) = messages.into_iter().find(|m| m.content.contains(needle)) {
-                    return m;
-                }
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            assert!(
+                status.is_success(),
+                "Discord poll_dm_containing failed ({status}): {body}"
+            );
+            let messages: Vec<DiscordMessage> =
+                serde_json::from_str(&body).expect("failed to parse DM messages response");
+            if let Some(m) = messages.into_iter().find(|m| m.content.contains(needle)) {
+                return m;
             }
 
             assert!(
@@ -205,7 +228,8 @@ impl DiscordTestClient {
     }
 
     /// Get a recent message to use as the `after_id` anchor for polling.
-    /// Returns the ID of the most recent message in the channel, or "0" if empty.
+    /// Returns the ID of the most recent message in the channel, or `"0"` if
+    /// the channel has no messages. Panics on HTTP or parse failure.
     pub async fn latest_message_id(&self) -> String {
         let url = format!(
             "{DISCORD_API}/channels/{}/messages?limit=1",
@@ -214,17 +238,20 @@ impl DiscordTestClient {
         let resp = self
             .http
             .get(&url)
-            .header("Authorization", format!("Bot {}", self.token))
             .send()
             .await
             .expect("failed to fetch latest Discord message");
 
-        if resp.status().is_success() {
-            let messages: Vec<DiscordMessage> = resp.json().await.unwrap_or_default();
-            if let Some(m) = messages.first() {
-                return m.id.clone();
-            }
-        }
-        "0".to_string()
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        assert!(
+            status.is_success(),
+            "Discord latest_message_id failed ({status}): {body}"
+        );
+        let messages: Vec<DiscordMessage> =
+            serde_json::from_str(&body).expect("failed to parse latest Discord message response");
+        messages
+            .first()
+            .map_or_else(|| "0".to_string(), |m| m.id.clone())
     }
 }

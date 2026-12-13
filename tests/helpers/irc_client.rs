@@ -8,8 +8,11 @@ use tokio::time::{Duration, timeout};
 /// S2S) to the test IRC server on port 6667, allowing tests to observe the
 /// IRC-visible effects of bridge operations.
 pub struct TestIrcClient {
+    nick: String,
     reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
     writer: tokio::io::WriteHalf<TcpStream>,
+    /// Persistent partial-line buffer so `read_line_timeout` is cancel-safe.
+    buf: Vec<u8>,
 }
 
 impl TestIrcClient {
@@ -21,8 +24,10 @@ impl TestIrcClient {
             .unwrap_or_else(|e| panic!("IRC connect to {addr} failed: {e}"));
         let (read, write) = tokio::io::split(stream);
         let mut client = Self {
+            nick: nick.to_string(),
             reader: BufReader::new(read),
             writer: write,
+            buf: Vec::new(),
         };
         client.send(&format!("NICK {nick}")).await;
         client
@@ -40,13 +45,48 @@ impl TestIrcClient {
             .expect("IRC write failed");
     }
 
-    /// Read one raw line. Returns `None` on timeout or EOF.
-    pub async fn read_line_timeout(&mut self, dur: Duration) -> Option<String> {
-        let mut line = String::new();
-        match timeout(dur, self.reader.read_line(&mut line)).await {
-            Ok(Ok(0) | Err(_)) | Err(_) => None,
-            Ok(Ok(_)) => Some(line.trim_end_matches(['\r', '\n']).to_string()),
+    /// Answer an inbound `PING` (both `PING :token` and `PING token`).
+    /// Returns `true` if `line` was a `PING` and was handled.
+    async fn handle_ping(&mut self, line: &str) -> bool {
+        if let Some(rest) = line.strip_prefix("PING ") {
+            let token = rest.strip_prefix(':').unwrap_or(rest);
+            self.send(&format!("PONG :{token}")).await;
+            return true;
         }
+        false
+    }
+
+    /// Cancel-safe single-line read using `fill_buf()` + `consume()` into
+    /// `self.buf`. Panics on unexpected EOF or I/O error.
+    async fn read_line_cancel_safe(&mut self) -> String {
+        loop {
+            let available = self
+                .reader
+                .fill_buf()
+                .await
+                .expect("IRC read failed in TestIrcClient");
+            assert!(
+                !available.is_empty(),
+                "IRC connection closed unexpectedly (EOF) in TestIrcClient"
+            );
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                self.buf.extend_from_slice(&available[..pos]);
+                self.reader.consume(pos + 1);
+                if self.buf.last() == Some(&b'\r') {
+                    self.buf.pop();
+                }
+                let raw = std::mem::take(&mut self.buf);
+                return String::from_utf8_lossy(&raw).into_owned();
+            }
+            let len = available.len();
+            self.buf.extend_from_slice(available);
+            self.reader.consume(len);
+        }
+    }
+
+    /// Read one raw line. Returns `None` on timeout; panics on EOF or I/O error.
+    pub async fn read_line_timeout(&mut self, dur: Duration) -> Option<String> {
+        timeout(dur, self.read_line_cancel_safe()).await.ok()
     }
 
     /// JOIN `channel` and wait for `RPL_ENDOFNAMES` (366).
@@ -62,8 +102,7 @@ impl TestIrcClient {
                 .read_line_timeout(remaining)
                 .await
                 .unwrap_or_else(|| panic!("timed out waiting for JOIN {channel} response (366)"));
-            if let Some(token) = line.strip_prefix("PING :") {
-                self.send(&format!("PONG :{token}")).await;
+            if self.handle_ping(&line).await {
                 continue;
             }
             // IRC format: :server NNN nick ...
@@ -80,6 +119,98 @@ impl TestIrcClient {
                     panic!("JOIN {channel} failed with error {n}: {line}");
                 }
             }
+        }
+    }
+
+    /// Poll `LINKS` until `bridge_name` appears in numeric `364` (`RPL_LINKS`).
+    /// Panics if `timeout_secs` elapses without success.
+    pub async fn wait_for_bridge_in_links(&mut self, bridge_name: &str, timeout_secs: u64) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+        loop {
+            self.send("LINKS").await;
+            let poll_end = tokio::time::Instant::now() + Duration::from_secs(1);
+            let mut found = false;
+            let mut end_of_links = false;
+            while !end_of_links {
+                let remaining = poll_end
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    break;
+                }
+                let Some(line) = self.read_line_timeout(remaining).await else {
+                    break;
+                };
+                if self.handle_ping(&line).await {
+                    continue;
+                }
+                let parts: Vec<&str> = line.splitn(5, ' ').collect();
+                match parts.get(1).copied() {
+                    Some("364") if parts.get(3).copied() == Some(bridge_name) => {
+                        found = true;
+                    }
+                    Some("365") => {
+                        end_of_links = true;
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Timed out after {timeout_secs}s: {bridge_name:?} not found in LINKS"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
+    /// Poll `WHOIS <nick>` until the server replies with numeric `311`
+    /// (`RPL_WHOISUSER`) for `nick`.
+    ///
+    /// Proves that `nick` is registered on IRC without sending a message that
+    /// could trigger on-demand introduction.
+    #[allow(dead_code)] // Used by e2e_irc but not e2e_discord.
+    pub async fn wait_for_whois(&mut self, nick: &str, timeout_dur: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout_dur;
+        loop {
+            self.send(&format!("WHOIS {nick}")).await;
+            let poll_end = tokio::time::Instant::now() + Duration::from_secs(1);
+            let mut found = false;
+            let mut done = false;
+            while !done {
+                let remaining = poll_end
+                    .checked_duration_since(tokio::time::Instant::now())
+                    .unwrap_or(Duration::ZERO);
+                if remaining.is_zero() {
+                    break;
+                }
+                let Some(line) = self.read_line_timeout(remaining).await else {
+                    break;
+                };
+                if self.handle_ping(&line).await {
+                    continue;
+                }
+                let parts: Vec<&str> = line.splitn(5, ' ').collect();
+                match parts.get(1).copied() {
+                    Some("311") if parts.get(3).is_some_and(|n| n.eq_ignore_ascii_case(nick)) => {
+                        found = true;
+                    }
+                    Some("318" | "401") => {
+                        done = true;
+                    }
+                    _ => {}
+                }
+            }
+            if found {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for WHOIS 311 for {nick:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
 
@@ -105,16 +236,15 @@ impl TestIrcClient {
                     .read_line_timeout(remaining)
                     .await
                     .unwrap_or_else(|| panic!("timed out waiting for NAMES reply for {channel}"));
-                if let Some(token) = line.strip_prefix("PING :") {
-                    self.send(&format!("PONG :{token}")).await;
+                if self.handle_ping(&line).await {
                     continue;
                 }
                 let parts: Vec<&str> = line.splitn(4, ' ').collect();
                 if parts.get(1) == Some(&"353") {
                     // :server 353 nick = #channel :@testbot user1 user2
-                    if let Some(trailing) = line.rsplit_once(':') {
+                    if let Some((_, trailing)) = line.split_once(" :") {
                         names.push(' ');
-                        names.push_str(trailing.1);
+                        names.push_str(trailing);
                     }
                 } else if parts.get(1) == Some(&"366") {
                     break;
@@ -123,8 +253,8 @@ impl TestIrcClient {
             // Check if any nick besides our own is present.
             let nicks: Vec<&str> = names
                 .split_whitespace()
-                .map(|n| n.trim_start_matches('@').trim_start_matches('+'))
-                .filter(|n| !n.eq_ignore_ascii_case("testbot"))
+                .map(|n| n.trim_start_matches(['~', '&', '@', '%', '+']))
+                .filter(|n| !n.eq_ignore_ascii_case(&self.nick))
                 .collect();
             if !nicks.is_empty() {
                 return;
@@ -176,35 +306,13 @@ impl TestIrcClient {
                 return None;
             }
             let line = self.read_line_timeout(remaining).await?;
-            if let Some(token) = line.strip_prefix("PING :") {
-                self.send(&format!("PONG :{token}")).await;
+            if self.handle_ping(&line).await {
                 continue;
             }
             if needles.iter().all(|n| line.contains(n)) {
                 return Some(line);
             }
         }
-    }
-
-    /// Read lines until a PRIVMSG is found where the prefix contains
-    /// `nick_fragment` and the message text contains `text_fragment`.
-    /// Panics if `timeout_dur` elapses first.
-    #[allow(dead_code)] // Used by e2e_irc but not e2e_discord.
-    pub async fn expect_privmsg(
-        &mut self,
-        nick_fragment: &str,
-        text_fragment: &str,
-        timeout_dur: Duration,
-    ) {
-        // :nick!user@host PRIVMSG target :text
-        self.try_expect_line_matching(&["PRIVMSG", nick_fragment, text_fragment], timeout_dur)
-            .await
-            .unwrap_or_else(|| {
-                panic!(
-                    "timed out waiting for PRIVMSG from nick~={nick_fragment:?} \
-                 with text~={text_fragment:?}"
-                )
-            });
     }
 
     /// Wait for the server to send a line containing numeric `code`.
@@ -219,8 +327,7 @@ impl TestIrcClient {
                 .read_line_timeout(remaining)
                 .await
                 .unwrap_or_else(|| panic!("timed out waiting for numeric {code}"));
-            if let Some(token) = line.strip_prefix("PING :") {
-                self.send(&format!("PONG :{token}")).await;
+            if self.handle_ping(&line).await {
                 continue;
             }
             // IRC format: :server NNN nick ...

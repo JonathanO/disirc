@@ -93,7 +93,14 @@ impl BridgeTasks {
                     return (recipient_user_id, text);
                 }
                 Ok(Some(_)) => {} // other command type — keep waiting
-                _ => panic!("discord_cmd_rx closed before receiving SendDm containing {needle:?}"),
+                Ok(None) => {
+                    panic!("discord_cmd_rx closed before receiving SendDm containing {needle:?}")
+                }
+                Err(e) => {
+                    panic!(
+                        "timed out ({e}) waiting for DiscordCommand::SendDm containing {needle:?}"
+                    )
+                }
             }
         }
     }
@@ -118,8 +125,13 @@ impl BridgeTasks {
                     return (recipient_user_id, text);
                 }
                 Ok(Some(_)) => {} // other command type — keep waiting
-                _ => {
+                Ok(None) => {
                     panic!("discord_cmd_rx closed before receiving SendBotDm containing {needle:?}")
+                }
+                Err(e) => {
+                    panic!(
+                        "timed out ({e}) waiting for DiscordCommand::SendBotDm containing {needle:?}"
+                    )
                 }
             }
         }
@@ -143,8 +155,11 @@ impl BridgeTasks {
                     return text;
                 }
                 Ok(Some(_)) => {} // other command type — keep waiting
-                _ => panic!(
+                Ok(None) => panic!(
                     "discord_cmd_rx closed before receiving SendMessage containing {needle:?}"
+                ),
+                Err(e) => panic!(
+                    "timed out ({e}) waiting for DiscordCommand::SendMessage containing {needle:?}"
                 ),
             }
         }
@@ -264,52 +279,6 @@ async fn relay_probe_until_seen(
     }
 }
 
-/// Poll LINKS until `bridge_name` appears, retrying every 500ms.
-/// Panics if `timeout_secs` elapses without success.
-async fn wait_for_bridge_in_links(
-    client: &mut helpers::TestIrcClient,
-    bridge_name: &str,
-    timeout_secs: u64,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        client.send("LINKS").await;
-        // Read lines for up to 1s looking for the bridge name or end-of-links.
-        let poll_end = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut found = false;
-        let mut end_of_links = false;
-        while !end_of_links {
-            let remaining = poll_end
-                .checked_duration_since(tokio::time::Instant::now())
-                .unwrap_or(Duration::ZERO);
-            if remaining.is_zero() {
-                break;
-            }
-            let Some(line) = client.read_line_timeout(remaining).await else {
-                break;
-            };
-            if let Some(token) = line.strip_prefix("PING :") {
-                client.send(&format!("PONG :{token}")).await;
-                continue;
-            }
-            if line.contains(bridge_name) {
-                found = true;
-            }
-            if line.contains(" 365 ") {
-                end_of_links = true;
-            }
-        }
-        if found {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Timed out after {timeout_secs}s: {bridge_name:?} not found in LINKS"
-        );
-        tokio::time::sleep(Duration::from_secs(2)).await;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -328,7 +297,7 @@ async fn e2e_bridge_connects_to_unrealircd() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
 
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     drop(tasks);
 }
@@ -349,7 +318,7 @@ async fn e2e_discord_to_irc_message_relay() {
     client.join("#e2e-test").await;
 
     // Wait for the S2S link to be established.
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     // Introduce Alice as an online Discord user in the guild that owns channel 111.
     tasks
@@ -407,9 +376,9 @@ async fn e2e_irc_to_discord_message_relay() {
             .await;
     client.join("#e2e-test").await;
 
-    // Introduce a pseudoclient so the bridge has a presence in #e2e-test and
+    // Introduce the bot pseudoclient so the bridge joins #e2e-test and
     // therefore receives PRIVMSGs sent to that channel.
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     tasks
         .discord_event_tx
@@ -429,10 +398,11 @@ async fn e2e_irc_to_discord_message_relay() {
         .await
         .unwrap();
 
-    // Lazy membership: bridgeuser is introduced but not in the channel.
-    // The bridge receives IRC messages via S2S regardless of pseudoclient
-    // channel membership.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait until the bot pseudoclient is registered on IRC and present in
+    // #e2e-test (proves MemberSnapshot was processed).
+    client
+        .expect_names_contain("#e2e-test", Duration::from_secs(15))
+        .await;
 
     // Send an IRC message from the test client.
     client.send_privmsg("#e2e-test", "hello from irc").await;
@@ -496,10 +466,15 @@ async fn e2e_snapshot_before_link_up_still_appears_in_burst() {
         .unwrap();
 
     // Now wait for the link to come up (this triggers the burst).
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
-    // EarlyUser was introduced in the burst (UID sent) but hasn't joined
-    // any channel yet (lazy membership).  Send a message to trigger the join.
+    // Verify EarlyUser was introduced by the burst itself (WHOIS 311) without
+    // injecting a message that could introduce them on demand.
+    client
+        .wait_for_whois("earlyuser", Duration::from_secs(15))
+        .await;
+
+    // Now send a message to confirm lazy channel join and message relay work.
     relay_probe_until_seen(
         &tasks,
         &mut client,
@@ -510,7 +485,7 @@ async fn e2e_snapshot_before_link_up_still_appears_in_burst() {
             channel_id: 111,
             content: "hello from early user",
         },
-        &["earlyuser"],
+        &["PRIVMSG", "earlyuser", "hello from early user"],
         Duration::from_secs(20),
     )
     .await;
@@ -532,7 +507,7 @@ async fn e2e_pseudoclient_appears_on_irc() {
             .await;
     client.join("#e2e-test").await;
 
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     tasks
         .discord_event_tx
@@ -552,24 +527,11 @@ async fn e2e_pseudoclient_appears_on_irc() {
         .await
         .unwrap();
 
-    // Lazy membership: TestUser joins when they speak. Send a message
-    // to trigger the join.
-    //
-    // The test IRC client should see TestUser's pseudoclient in the channel.
-    relay_probe_until_seen(
-        &tasks,
-        &mut client,
-        &Probe {
-            author_id: 2001,
-            author_name: "testuser",
-            author_display_name: "TestUser",
-            channel_id: 111,
-            content: "hello from testuser",
-        },
-        &["testuser"],
-        Duration::from_secs(20),
-    )
-    .await;
+    // Verify TestUser is introduced directly from MemberSnapshot (WHOIS 311)
+    // before any message is sent.
+    client
+        .wait_for_whois("testuser", Duration::from_secs(15))
+        .await;
 
     drop(tasks);
 }
@@ -588,7 +550,7 @@ async fn e2e_discord_mention_resolved_to_nick_on_irc() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
     client.join("#e2e-test").await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     // Introduce two users: Alice (who will send) and Bob (who will be mentioned).
     tasks
@@ -663,7 +625,7 @@ async fn e2e_irc_mention_resolved_to_discord_id() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
     client.join("#e2e-test").await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     // Introduce Bob as a pseudoclient.
     tasks
@@ -684,10 +646,11 @@ async fn e2e_irc_mention_resolved_to_discord_id() {
         .await
         .unwrap();
 
-    // Lazy membership: Bob is introduced but not in the channel.
-    // Mention resolution works regardless — it's a PM nick lookup.
-    // Small delay to let the bridge process the MemberSnapshot.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait until the bot pseudoclient has joined #e2e-test so we know the
+    // bridge has processed MemberSnapshot before sending the mention.
+    client
+        .expect_names_contain("#e2e-test", Duration::from_secs(15))
+        .await;
 
     // IRC user mentions @Bob — should resolve to <@6001> in the Discord command.
     client
@@ -730,7 +693,7 @@ async fn e2e_killed_pseudoclient_reintroduced() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
     client.join("#e2e-test").await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 45).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 45).await;
 
     // Introduce a pseudoclient with a unique name (no collision risk).
     tasks
@@ -774,16 +737,18 @@ async fn e2e_killed_pseudoclient_reintroduced() {
         .await;
     client.send("KILL KillTarget :testing kill").await;
 
-    // Wait for the QUIT notification to ensure the bridge has processed
-    // the KILL before we inject a new Discord message.
+    // Wait for the QUIT notification to confirm UnrealIRCd executed the KILL.
     client
         .expect_line_containing("QUIT", Duration::from_secs(10))
         .await;
 
-    // Small delay to let the bridge process the KILL and reintroduce.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Verify automatic reintroduction (reintroduce_on_kill = true) via WHOIS
+    // BEFORE injecting any Discord message.
+    client
+        .wait_for_whois("killtarget", Duration::from_secs(15))
+        .await;
 
-    // Confirm reintroduction by having the pseudoclient speak again.
+    // Also confirm the reintroduced pseudoclient can still relay messages.
     relay_probe_until_seen(
         &tasks,
         &mut client,
@@ -794,7 +759,7 @@ async fn e2e_killed_pseudoclient_reintroduced() {
             channel_id: 111,
             content: "post-kill probe",
         },
-        &["post-kill probe"],
+        &["PRIVMSG", "post-kill probe"],
         Duration::from_secs(20),
     )
     .await;
@@ -826,7 +791,7 @@ async fn e2e_irc_privmsg_to_pseudoclient_relays_as_dm() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
     client.join("#e2e-test").await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     // Introduce Alice as a pseudoclient.
     tasks
@@ -847,9 +812,10 @@ async fn e2e_irc_privmsg_to_pseudoclient_relays_as_dm() {
         .await
         .unwrap();
 
-    // Lazy membership: Alice is introduced but not in any channel.
-    // Wait briefly for the bridge to process the MemberSnapshot.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait until Alice is registered on IRC before sending a DM to her.
+    client
+        .wait_for_whois("alice", Duration::from_secs(15))
+        .await;
 
     // Send a /msg to Alice's pseudoclient nick. UnrealIRCd resolves nick→UID
     // and delivers the PRIVMSG to the bridge via S2S.
@@ -886,7 +852,7 @@ async fn e2e_discord_dm_with_nick_colon_relays_to_irc() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
     client.join("#e2e-test").await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     // Introduce Alice as a pseudoclient (she's the Discord user who will DM).
     tasks
@@ -907,8 +873,10 @@ async fn e2e_discord_dm_with_nick_colon_relays_to_irc() {
         .await
         .unwrap();
 
-    // Lazy membership: wait for bridge to process MemberSnapshot.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait until Alice is registered on IRC before injecting her DM.
+    client
+        .wait_for_whois("alice", Duration::from_secs(15))
+        .await;
 
     // Alice DMs the bridge bot with nick-colon addressing to testbot.
     tasks
@@ -945,7 +913,7 @@ async fn e2e_discord_dm_unresolvable_sends_help() {
         helpers::TestIrcClient::connect(&format!("{}:{}", irc.host, irc.client_port), "testbot")
             .await;
     client.join("#e2e-test").await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
 
     // Introduce Alice.
     tasks
@@ -966,8 +934,10 @@ async fn e2e_discord_dm_unresolvable_sends_help() {
         .await
         .unwrap();
 
-    // Lazy membership: wait for bridge to process MemberSnapshot.
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    // Wait until Alice is registered on IRC before injecting her DM.
+    client
+        .wait_for_whois("alice", Duration::from_secs(15))
+        .await;
 
     // Alice DMs the bot with no addressing — should get a help message back.
     tasks

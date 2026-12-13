@@ -48,7 +48,7 @@ jobs:
           echo 'rustflags = ["-C", "link-arg=--ld-path=wild"]' >> .cargo/config.toml
 
       - name: Generate diff
-        run: git diff origin/${{ github.base_ref }}.. | tee pr.diff
+        run: git diff origin/${{ github.base_ref }}...HEAD | tee pr.diff
 
       - name: Run mutants on diff
         run: cargo mutants --no-shuffle -vV --in-diff pr.diff --in-place

@@ -11,7 +11,7 @@ fmt:
 
 # Lint
 clippy:
-    cargo clippy -- -D warnings
+    cargo clippy --all-targets -- -D warnings
 
 # Run unit and integration tests
 test:
@@ -41,11 +41,11 @@ run:
 
 # Run mutation testing on a specific file
 mutants file:
-    cargo mutants --timeout 20 --file {{file}} -- --lib
+    HEGEL_DEFAULT_PROFILE=mutants cargo mutants --timeout 20 --file {{file}} -- --lib
 
 # Run mutation testing on the whole codebase
 mutants-all:
-    cargo mutants --timeout 20 -j 4 -- --lib
+    HEGEL_DEFAULT_PROFILE=mutants cargo mutants --timeout 20 -j 4 -- --lib
 
 # Start a local UnrealIRCd in the background
 ircd-start:

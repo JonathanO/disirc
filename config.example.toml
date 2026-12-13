@@ -14,12 +14,14 @@ link_name = "disirc.example.net"
 link_password = "CHANGE_ME"
 sid = "0D0"            # must match [0-9][A-Z0-9]{2}
 # description = "disirc bridge"  # optional, has a default
-# connect_timeout = 15           # TCP connect timeout in seconds, default: 15
+# connect_timeout = 15           # TCP, TLS, and S2S handshake timeout in seconds, default: 15
 
 [pseudoclients]
-# ident = "discord"         # optional, default: "discord"
-# reintroduce_on_kill = false  # re-introduce pseudoclients after /kill, default: false
-# dm_bridging = true         # bridge IRC /msg <-> Discord DMs, default: true
+# ident = "discord"              # optional, default: "discord"
+# reintroduce_on_kill = false    # re-introduce pseudoclients after /kill, default: false
+# dm_bridging = true             # bridge IRC /msg <-> Discord DMs, default: true
+# channel_idle_timeout_secs = 1209600  # PART channel after idle seconds (0 = disabled), default: 1209600 (14 days)
+# offline_timeout_secs = 2592000       # QUIT offline user after idle seconds (0 = disabled), default: 2592000 (30 days)
 # state_file = "/var/lib/disirc/state.json"  # persist pseudoclient state across restarts
 
 # [formatting]

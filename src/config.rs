@@ -39,13 +39,19 @@ pub fn load_and_validate(path: impl AsRef<Path>) -> Result<Config, ConfigError> 
 
 /// Return the config file path from a CLI argument iterator.
 ///
-/// Looks for `--config <path>`; defaults to `config.toml` if not found.
-/// Accepts an iterator so it can be tested without touching `std::env::args()`.
+/// Looks for `--config <path>` or `--config=<path>`; defaults to `config.toml`
+/// if not found. Accepts an iterator so it can be tested without touching
+/// `std::env::args()`.
 pub fn config_path_from_iter(mut args: impl Iterator<Item = String>) -> PathBuf {
     args.next(); // skip argv[0] (program name)
     while let Some(arg) = args.next() {
         if arg == "--config"
             && let Some(path) = args.next()
+        {
+            return PathBuf::from(path);
+        }
+        if let Some(path) = arg.strip_prefix("--config=")
+            && !path.is_empty()
         {
             return PathBuf::from(path);
         }
@@ -64,7 +70,7 @@ pub fn config_path_from_args() -> PathBuf {
 // Structs
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub discord: DiscordConfig,
@@ -77,13 +83,21 @@ pub struct Config {
     pub bridges: Vec<BridgeEntry>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[derive(Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct DiscordConfig {
     pub token: String,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
+impl std::fmt::Debug for DiscordConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiscordConfig")
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+#[derive(Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct IrcConfig {
     pub uplink: String,
@@ -101,11 +115,26 @@ pub struct IrcConfig {
     pub connect_timeout: u64,
 }
 
+impl std::fmt::Debug for IrcConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IrcConfig")
+            .field("uplink", &self.uplink)
+            .field("port", &self.port)
+            .field("tls", &self.tls)
+            .field("link_name", &self.link_name)
+            .field("link_password", &"<redacted>")
+            .field("sid", &self.sid)
+            .field("description", &self.description)
+            .field("connect_timeout", &self.connect_timeout)
+            .finish()
+    }
+}
+
 fn default_connect_timeout() -> u64 {
     15
 }
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct PseudoclientConfig {
     #[serde(default = "default_ident")]
@@ -132,7 +161,7 @@ pub struct PseudoclientConfig {
     pub state_file: Option<String>,
 }
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[derive(Debug, Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct FormattingConfig {
     /// Convert leading `nick:` or `nick,` in IRC messages to Discord mentions.
@@ -156,12 +185,28 @@ fn default_offline_timeout() -> u64 {
     2_592_000 // 30 days
 }
 
-#[derive(Debug, Deserialize, PartialEq, Clone)]
+#[derive(Deserialize, PartialEq, Eq, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeEntry {
     pub discord_channel_id: String,
     pub irc_channel: String,
     pub webhook_url: Option<String>,
+}
+
+impl std::fmt::Debug for BridgeEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted = self.webhook_url.as_deref().map(|url| {
+            crate::discord::webhook_id_from_url(url).map_or_else(
+                || "<redacted>".to_string(),
+                |id| format!("<redacted webhook id={id}>"),
+            )
+        });
+        f.debug_struct("BridgeEntry")
+            .field("discord_channel_id", &self.discord_channel_id)
+            .field("irc_channel", &self.irc_channel)
+            .field("webhook_url", &redacted)
+            .finish()
+    }
 }
 
 fn default_true() -> bool {
@@ -173,17 +218,29 @@ fn default_true() -> bool {
 // ---------------------------------------------------------------------------
 
 impl Config {
-    /// Validate all fields according to the rules in `specs/01-configuration.md`.
+    /// Validate all fields according to `specs/01-configuration/spec.md`.
     /// Returns `Err(ConfigError::Validation(...))` on the first violation found.
     pub fn validate(&self) -> Result<(), ConfigError> {
         require_non_empty("discord.token", &self.discord.token)?;
+        require_single_line("discord.token", &self.discord.token)?;
         require_non_empty("irc.uplink", &self.irc.uplink)?;
+        if self.irc.port == 0 {
+            return Err(ConfigError::Validation("irc.port must be non-zero".into()));
+        }
+        if self.irc.connect_timeout == 0 {
+            return Err(ConfigError::Validation(
+                "irc.connect_timeout must be non-zero".into(),
+            ));
+        }
         require_non_empty("irc.link_password", &self.irc.link_password)?;
         require_single_line("irc.link_password", &self.irc.link_password)?;
         require_single_line("irc.description", &self.irc.description)?;
         validate_sid(&self.irc.sid)?;
         validate_link_name(&self.irc.link_name)?;
         validate_ident(&self.pseudoclients.ident)?;
+        if let Some(ref state_file) = self.pseudoclients.state_file {
+            validate_state_file(state_file)?;
+        }
 
         if self.bridges.is_empty() {
             return Err(ConfigError::Validation(
@@ -201,6 +258,35 @@ impl Config {
 
         validate_no_duplicates(&self.bridges)
     }
+
+    /// Return the names of non-reloadable sections that differ from `other`.
+    #[must_use]
+    pub(crate) fn non_reloadable_changes(&self, other: &Self) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.discord != other.discord {
+            changed.push("discord");
+        }
+        if self.irc != other.irc {
+            changed.push("irc");
+        }
+        if self.pseudoclients != other.pseudoclients {
+            changed.push("pseudoclients");
+        }
+        if self.formatting != other.formatting {
+            changed.push("formatting");
+        }
+        changed
+    }
+}
+
+/// Reject state file paths that cannot produce a temp file name or contain NUL.
+fn validate_state_file(path: &str) -> Result<(), ConfigError> {
+    if path.contains('\0') || Path::new(path).file_name().is_none() {
+        return Err(ConfigError::Validation(format!(
+            "pseudoclients.state_file {path:?} is invalid: must include a file name and no NUL"
+        )));
+    }
+    Ok(())
 }
 
 /// Reject empty / whitespace-only strings for required credential fields.
@@ -269,50 +355,57 @@ fn validate_sid(sid: &str) -> Result<(), ConfigError> {
     }
 }
 
-/// Server name must be hostname-like: two or more dot-separated labels,
-/// each label non-empty, containing only `[A-Za-z0-9-]`, not starting or
+/// Server name must be hostname-like: 1–253 bytes, two or more dot-separated
+/// labels of 1–63 bytes each, containing only `[A-Za-z0-9-]`, not starting or
 /// ending with `-`.
 fn validate_link_name(name: &str) -> Result<(), ConfigError> {
+    const MAX_HOST_LEN: usize = 253;
+    const MAX_LABEL_LEN: usize = 63;
+
     let err = || {
         ConfigError::Validation(format!(
             "irc.link_name {name:?} is invalid: must be a valid server hostname (e.g. discord.example.net)"
         ))
     };
 
-    if name.is_empty() {
+    if name.is_empty() || name.len() > MAX_HOST_LEN {
         return Err(err());
     }
 
-    let labels: Vec<&str> = name.split('.').collect();
-    if labels.len() < 2 {
-        return Err(err()); // no dot → not a server name
+    let mut label_count = 0usize;
+    for label in name.split('.') {
+        label_count += 1;
+        if label.is_empty()
+            || label.len() > MAX_LABEL_LEN
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(err());
+        }
     }
 
-    for label in &labels {
-        if label.is_empty() {
-            return Err(err()); // consecutive dots or leading/trailing dot
-        }
-        if label.starts_with('-') || label.ends_with('-') {
-            return Err(err());
-        }
-        if !label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-            return Err(err());
-        }
+    if label_count < 2 {
+        return Err(err());
     }
 
     Ok(())
 }
 
-/// A Discord channel ID is a snowflake: a 64-bit unsigned integer.  Only its
-/// canonical decimal form is accepted (no leading zeros), so that two
-/// spellings of one ID cannot pass the duplicate check and then share a slot
-/// in the routing table.
+/// A Discord channel ID is a non-zero snowflake (`1..=u64::MAX`). Only its
+/// canonical decimal form is accepted (no leading zeros), so two spellings
+/// cannot pass duplicate checking and share a slot in the routing table.
 fn validate_discord_channel_id(id: &str) -> Result<(), ConfigError> {
-    let canonical = id.parse::<u64>().is_ok_and(|n| n.to_string() == id);
-    if !canonical {
+    let valid = !id.is_empty()
+        && !id.starts_with('0')
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<u64>().is_ok();
+    if !valid {
         return Err(ConfigError::Validation(format!(
-            "bridge discord_channel_id {id:?} is invalid: must be a 64-bit unsigned \
-             integer in decimal with no leading zeros"
+            "bridge discord_channel_id {id:?} is invalid: must be a non-zero 64-bit \
+             unsigned integer in decimal with no leading zeros"
         )));
     }
     Ok(())
@@ -348,18 +441,20 @@ fn validate_irc_channel(channel: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// Webhook URL must be HTTPS with host `discord.com` or `discordapp.com`
-/// and path starting with `/api/webhooks/`.
+/// Webhook URL must be HTTPS with a Discord host and path
+/// `/api/webhooks/<id>/<token>`. The raw URL is omitted from error messages
+/// so bearer tokens are never logged.
 fn validate_webhook_url(url: &str) -> Result<(), ConfigError> {
     // Delegate to the runtime parser so the validator and the send path
     // stay in sync on accepted domains and URL shape.
     if crate::discord::webhook_id_from_url(url).is_some() {
         Ok(())
     } else {
-        Err(ConfigError::Validation(format!(
-            "bridge webhook_url {url:?} is invalid: must be \
+        Err(ConfigError::Validation(
+            "bridge webhook_url is invalid: must be \
              https://<discord-host>/api/webhooks/<id>/<token>"
-        )))
+                .into(),
+        ))
     }
 }
 
@@ -395,7 +490,7 @@ fn validate_no_duplicates(bridges: &[BridgeEntry]) -> Result<(), ConfigError> {
 // ---------------------------------------------------------------------------
 
 /// Describes the changes between two sets of bridge entries.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct BridgeDiff {
     pub added: Vec<BridgeEntry>,
     pub removed: Vec<BridgeEntry>,
@@ -412,43 +507,59 @@ impl BridgeDiff {
 
 /// Compute the diff between `old` and `new` bridge entry slices.
 ///
-/// Entries are keyed on `(discord_channel_id, irc_channel)`.  An entry
-/// present in `new` but not `old` is *added*; present in `old` but not `new`
-/// is *removed*.  If the key matches but `webhook_url` differs, the entry
-/// appears in `webhook_changed` (with the **new** value).
+/// Entries are keyed on `(discord_channel_id, irc_channel.to_lowercase())`.
+/// Output vectors preserve input slice order deterministically.
 #[must_use]
 pub fn diff_bridges(old: &[BridgeEntry], new: &[BridgeEntry]) -> BridgeDiff {
     use std::collections::HashMap;
 
-    type Key<'a> = (&'a str, &'a str);
+    type Key<'a> = (&'a str, String);
 
     let old_map: HashMap<Key<'_>, &BridgeEntry> = old
         .iter()
-        .map(|e| ((e.discord_channel_id.as_str(), e.irc_channel.as_str()), e))
+        .map(|e| {
+            (
+                (e.discord_channel_id.as_str(), e.irc_channel.to_lowercase()),
+                e,
+            )
+        })
         .collect();
 
     let new_map: HashMap<Key<'_>, &BridgeEntry> = new
         .iter()
-        .map(|e| ((e.discord_channel_id.as_str(), e.irc_channel.as_str()), e))
+        .map(|e| {
+            (
+                (e.discord_channel_id.as_str(), e.irc_channel.to_lowercase()),
+                e,
+            )
+        })
         .collect();
 
     let mut added = Vec::new();
     let mut removed = Vec::new();
     let mut webhook_changed = Vec::new();
 
-    for (key, new_entry) in &new_map {
-        match old_map.get(key) {
-            None => added.push((*new_entry).clone()),
+    for new_entry in new {
+        let key = (
+            new_entry.discord_channel_id.as_str(),
+            new_entry.irc_channel.to_lowercase(),
+        );
+        match old_map.get(&key) {
+            None => added.push(new_entry.clone()),
             Some(old_entry) if old_entry.webhook_url != new_entry.webhook_url => {
-                webhook_changed.push((*new_entry).clone());
+                webhook_changed.push(new_entry.clone());
             }
-            Some(_) => {} // unchanged
+            Some(_) => {}
         }
     }
 
-    for (key, old_entry) in &old_map {
-        if !new_map.contains_key(key) {
-            removed.push((*old_entry).clone());
+    for old_entry in old {
+        let key = (
+            old_entry.discord_channel_id.as_str(),
+            old_entry.irc_channel.to_lowercase(),
+        );
+        if !new_map.contains_key(&key) {
+            removed.push(old_entry.clone());
         }
     }
 
@@ -1302,9 +1413,8 @@ mod tests {
     #[test]
     fn load_and_validate_rejects_bad_sid() {
         // Syntactically valid TOML that parses fine but has an invalid SID.
-        let dir = std::env::temp_dir().join("disirc_test_load_validate");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("bad_sid.toml");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_sid.toml");
         std::fs::write(
             &path,
             r##"
@@ -1328,7 +1438,6 @@ mod tests {
             result.is_err(),
             "load_and_validate should reject invalid SID"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- config_path_from_iter ---
@@ -1348,6 +1457,18 @@ mod tests {
             "disirc".to_string(),
             "--config".to_string(),
             "/etc/disirc.toml".to_string(),
+        ];
+        assert_eq!(
+            config_path_from_iter(args.into_iter()),
+            PathBuf::from("/etc/disirc.toml")
+        );
+    }
+
+    #[test]
+    fn config_path_from_equals_flag() {
+        let args = vec![
+            "disirc".to_string(),
+            "--config=/etc/disirc.toml".to_string(),
         ];
         assert_eq!(
             config_path_from_iter(args.into_iter()),
@@ -1429,5 +1550,170 @@ mod tests {
             !cfg.formatting.irc_nick_colon_mention,
             "explicit false should be respected"
         );
+    }
+
+    #[test]
+    fn discord_channel_id_zero_rejected() {
+        let mut cfg = parse(MINIMAL_TOML);
+        cfg.bridges[0].discord_channel_id = "0".into();
+        assert!(cfg.validate().is_err(), "channel id 0 must be rejected");
+    }
+
+    #[test]
+    fn webhook_validation_error_does_not_leak_token() {
+        let mut cfg = parse(MINIMAL_TOML);
+        let secret = "super_secret_webhook_token_12345";
+        cfg.bridges[0].webhook_url = Some(format!("http://discord.com/api/webhooks/123/{secret}"));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            !err.contains(secret),
+            "validation error must not leak webhook token: {err}"
+        );
+    }
+
+    #[test]
+    fn config_debug_redacts_secrets() {
+        let mut cfg = parse(MINIMAL_TOML);
+        cfg.discord.token = "BOT_SECRET_TOKEN".into();
+        cfg.irc.link_password = "IRC_SECRET_PASS".into();
+        cfg.bridges[0].webhook_url =
+            Some("https://discord.com/api/webhooks/123456789/WEBHOOK_SECRET".into());
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("BOT_SECRET_TOKEN"), "leaked bot token: {dbg}");
+        assert!(
+            !dbg.contains("IRC_SECRET_PASS"),
+            "leaked link password: {dbg}"
+        );
+        assert!(
+            !dbg.contains("WEBHOOK_SECRET"),
+            "leaked webhook token: {dbg}"
+        );
+        assert!(
+            dbg.contains("DiscordConfig")
+                && dbg.contains("IrcConfig")
+                && dbg.contains("<redacted>")
+                && dbg.contains("<redacted webhook id=123456789>"),
+            "Debug must format structs with redacted placeholders: {dbg}"
+        );
+    }
+
+    #[test]
+    fn irc_port_zero_and_connect_timeout_zero_rejected() {
+        let mut cfg = parse(MINIMAL_TOML);
+        cfg.irc.port = 0;
+        assert!(cfg.validate().is_err(), "port 0 must be rejected");
+
+        let mut cfg2 = parse(MINIMAL_TOML);
+        cfg2.irc.connect_timeout = 0;
+        assert!(
+            cfg2.validate().is_err(),
+            "connect_timeout 0 must be rejected"
+        );
+    }
+
+    #[test]
+    fn discord_token_with_crlf_or_nul_rejected() {
+        for bad in ["tok\r\n", "tok\n", "tok\0"] {
+            let mut cfg = parse(MINIMAL_TOML);
+            cfg.discord.token = bad.into();
+            assert!(
+                cfg.validate().is_err(),
+                "token with control char {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_or_root_state_file_rejected() {
+        for bad in ["", "/", ".", "foo\0bar"] {
+            let mut cfg = parse(MINIMAL_TOML);
+            cfg.pseudoclients.state_file = Some(bad.into());
+            assert!(
+                cfg.validate().is_err(),
+                "invalid state_file {bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn diff_bridges_treats_irc_channel_case_insensitively() {
+        let old = vec![BridgeEntry {
+            discord_channel_id: "111".into(),
+            irc_channel: "#General".into(),
+            webhook_url: None,
+        }];
+        let new = vec![BridgeEntry {
+            discord_channel_id: "111".into(),
+            irc_channel: "#general".into(),
+            webhook_url: None,
+        }];
+        let diff = diff_bridges(&old, &new);
+        assert!(
+            diff.is_empty(),
+            "case-only irc_channel change should not be a remove+add: {diff:?}"
+        );
+    }
+
+    #[hegel::test]
+    fn accepted_discord_channel_id_is_non_zero_canonical(tc: TestCase) {
+        let raw = tc.draw(gs::text().max_size(32));
+        if validate_discord_channel_id(&raw).is_ok() {
+            let n: u64 = raw.parse().expect("validated id must parse as u64");
+            assert!(n > 0, "validated snowflake must be non-zero");
+            assert_eq!(n.to_string(), raw);
+        }
+    }
+
+    #[test]
+    fn non_reloadable_changes_reports_each_changed_section() {
+        let base = parse(MINIMAL_TOML);
+        assert_eq!(base.non_reloadable_changes(&base), Vec::<&str>::new());
+
+        let mut changed_discord = base.clone();
+        changed_discord.discord.token = "Bot other".into();
+        assert_eq!(
+            base.non_reloadable_changes(&changed_discord),
+            vec!["discord"]
+        );
+
+        let mut changed_irc = base.clone();
+        changed_irc.irc.port = 6901;
+        assert_eq!(base.non_reloadable_changes(&changed_irc), vec!["irc"]);
+
+        let mut changed_pc = base.clone();
+        changed_pc.pseudoclients.dm_bridging = false;
+        assert_eq!(
+            base.non_reloadable_changes(&changed_pc),
+            vec!["pseudoclients"]
+        );
+
+        let mut changed_fmt = base.clone();
+        changed_fmt.formatting.irc_nick_colon_mention = false;
+        assert_eq!(
+            base.non_reloadable_changes(&changed_fmt),
+            vec!["formatting"]
+        );
+    }
+
+    #[test]
+    fn validate_link_name_enforces_rfc_253_total_and_63_label_limits() {
+        // 63-byte labels up to 253 bytes total (63 + 1 + 63 + 1 + 63 + 1 + 61 = 253).
+        let label63 = "a".repeat(63);
+        let exact_253 = format!("{label63}.{label63}.{label63}.{}", "b".repeat(61));
+        assert_eq!(exact_253.len(), 253);
+        assert!(validate_link_name(&exact_253).is_ok());
+
+        // 254 and 255 bytes total must fail.
+        let over_254 = format!("{label63}.{label63}.{label63}.{}", "b".repeat(62));
+        assert_eq!(over_254.len(), 254);
+        assert!(validate_link_name(&over_254).is_err());
+
+        let over_255 = format!("{label63}.{label63}.{label63}.{}", "b".repeat(63));
+        assert_eq!(over_255.len(), 255);
+        assert!(validate_link_name(&over_255).is_err());
+
+        // 64-byte and 65-byte labels must fail even when total < 253.
+        assert!(validate_link_name(&format!("{}.net", "a".repeat(64))).is_err());
+        assert!(validate_link_name(&format!("{}.net", "a".repeat(65))).is_err());
     }
 }

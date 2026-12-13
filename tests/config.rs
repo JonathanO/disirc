@@ -21,9 +21,7 @@ fn load_valid_file_succeeds() {
 
 #[test]
 fn load_nonexistent_file_returns_io_error() {
-    let result = load(fixture("does_not_exist.toml"));
-    assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = load(fixture("does_not_exist.toml")).expect_err("missing file should fail");
     assert!(
         matches!(err, disirc::config::ConfigError::Io(_)),
         "expected Io error, got {err:?}"
@@ -32,9 +30,7 @@ fn load_nonexistent_file_returns_io_error() {
 
 #[test]
 fn load_invalid_toml_returns_parse_error() {
-    let result = load(fixture("invalid_toml.toml"));
-    assert!(result.is_err());
-    let err = result.unwrap_err();
+    let err = load(fixture("invalid_toml.toml")).expect_err("invalid TOML should fail");
     assert!(
         matches!(err, disirc::config::ConfigError::Parse(_)),
         "expected Parse error, got {err:?}"

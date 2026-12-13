@@ -2,7 +2,6 @@ use std::collections::{HashMap, HashSet};
 
 use crate::discord::DiscordPresence;
 use crate::irc::S2SCommand;
-use crate::irc::unreal::{IrcCommand, IrcMessage};
 
 // ---------------------------------------------------------------------------
 // Nick sanitization
@@ -21,7 +20,7 @@ pub(crate) fn is_valid_nick_char(c: char) -> bool {
 /// Sanitize a Discord username into a valid IRC nick.
 ///
 /// 1. Replace invalid chars with `_`.
-/// 2. If result starts with a digit, prefix with `d`.
+/// 2. If result starts with a digit or `-`, prefix with `d`.
 /// 3. Truncate to 30 characters.
 #[must_use]
 pub(crate) fn sanitize_nick(username: &str) -> String {
@@ -30,7 +29,7 @@ pub(crate) fn sanitize_nick(username: &str) -> String {
         .map(|c| if is_valid_nick_char(c) { c } else { '_' })
         .collect();
 
-    if nick.starts_with(|c: char| c.is_ascii_digit()) {
+    if nick.starts_with(|c: char| c.is_ascii_digit() || c == '-') {
         nick.insert(0, 'd');
     }
 
@@ -47,7 +46,8 @@ pub(crate) fn sanitize_nick(username: &str) -> String {
 /// 1. Try `base` as-is.
 /// 2. Append `_` up to 3 times.
 /// 3. Truncate + append last 8 hex digits of Discord user ID.
-/// 4. Final fallback: `d` + 6-char UID suffix (guaranteed unique).
+/// 4. Final fallback: `d` + 6-char UID suffix (with `_` suffixing if somehow taken).
+#[cfg(test)]
 #[must_use]
 pub(crate) fn resolve_nick(
     base: &str,
@@ -55,8 +55,17 @@ pub(crate) fn resolve_nick(
     uid: &str,
     existing_nicks: &NickSet,
 ) -> String {
+    resolve_nick_with(base, discord_user_id, uid, |n| existing_nicks.contains(n))
+}
+
+fn resolve_nick_with(
+    base: &str,
+    discord_user_id: u64,
+    uid: &str,
+    is_taken: impl Fn(&str) -> bool,
+) -> String {
     // Try base nick
-    if !existing_nicks.contains(base) {
+    if !is_taken(base) {
         return base.to_string();
     }
 
@@ -64,7 +73,7 @@ pub(crate) fn resolve_nick(
     let mut candidate = base.to_string();
     for _ in 0..3 {
         candidate.push('_');
-        if candidate.len() <= 30 && !existing_nicks.contains(&candidate) {
+        if candidate.len() <= 30 && !is_taken(&candidate) {
             return candidate;
         }
     }
@@ -72,25 +81,31 @@ pub(crate) fn resolve_nick(
     // Truncate + append 8 hex digits of Discord user ID
     let hex_suffix = format!("{:08x}", discord_user_id & 0xFFFF_FFFF);
     let max_prefix_len = 30 - hex_suffix.len(); // 22
-    let mut hex_candidate = base.to_string();
-    hex_candidate.truncate(max_prefix_len);
+    let mut hex_candidate: String = base.chars().take(max_prefix_len).collect();
     hex_candidate.push_str(&hex_suffix);
-    if !existing_nicks.contains(&hex_candidate) {
+    if !is_taken(&hex_candidate) {
         return hex_candidate;
     }
 
-    // Final fallback: d + 6-char UID suffix (guaranteed unique)
-    uid_nick(uid)
+    // Final fallback: d + 6-char UID suffix (append `_` if an external user
+    // happens to hold the exact UID nick).
+    let mut fallback = uid_nick(uid);
+    while is_taken(&fallback) && fallback.len() < 30 {
+        fallback.push('_');
+    }
+    fallback
 }
 
-/// Derive the guaranteed-unique nick from a UID: `d` + last 6 chars.
+/// Derive a fallback nick from a UID: `d` + last 6 characters.
 ///
 /// UID format: 3-char SID + 6 alphanumeric chars.
-/// Example: `0D0ABCXYZ` → `dABCXYZ` (but we take last 6 of 9-char UID).
+/// Example: `0D0ABCXYZ` → `dABCXYZ`.
 #[must_use]
 pub(crate) fn uid_nick(uid: &str) -> String {
     debug_assert!(uid.len() >= 4, "UID too short: {uid}");
-    let suffix = &uid[uid.len().saturating_sub(6)..];
+    let chars: Vec<char> = uid.chars().collect();
+    let start = chars.len().saturating_sub(6);
+    let suffix: String = chars[start..].iter().collect();
     format!("d{suffix}")
 }
 
@@ -314,12 +329,13 @@ pub(crate) struct PseudoclientManager {
     uid_generator: UidGenerator,
     /// Discord user ID → state.
     by_discord_id: HashMap<u64, PseudoclientState>,
-    /// IRC nick (lowercased) → Discord user ID.
+    /// IRC nick (lowercased) → Discord user ID (active pseudoclients only).
     nick_to_discord: HashMap<String, u64>,
-    /// IRC UID → Discord user ID.
+    /// IRC UID → Discord user ID (active pseudoclients only).
     uid_to_discord: HashMap<String, u64>,
-    /// Known nicks on the network (for collision detection).
-    known_nicks: NickSet,
+    /// External IRC nicks on the network (kept separate from pseudoclient nicks
+    /// so external quits cannot erase a live pseudoclient's nick).
+    external_nicks: NickSet,
 }
 
 impl PseudoclientManager {
@@ -332,18 +348,37 @@ impl PseudoclientManager {
             by_discord_id: HashMap::new(),
             nick_to_discord: HashMap::new(),
             uid_to_discord: HashMap::new(),
-            known_nicks: NickSet::new(),
+            external_nicks: NickSet::new(),
         }
+    }
+
+    /// Return the 3-character SID owned by this bridge.
+    #[must_use]
+    pub(crate) fn our_sid(&self) -> &str {
+        &self.uid_generator.sid
+    }
+
+    /// Check if `nick` is currently held by an external user or any active
+    /// pseudoclient (optionally excluding one lowercased nick).
+    fn is_nick_taken(&self, nick: &str, ignore_lower: Option<&str>) -> bool {
+        let lower = nick.to_ascii_lowercase();
+        if self.external_nicks.contains(nick) {
+            return true;
+        }
+        if ignore_lower == Some(lower.as_str()) {
+            return false;
+        }
+        self.nick_to_discord.contains_key(&lower)
     }
 
     /// Register an external IRC nick (from burst or network events).
     pub(crate) fn register_external_nick(&mut self, nick: &str) {
-        self.known_nicks.insert(nick);
+        self.external_nicks.insert(nick);
     }
 
     /// Remove an external IRC nick (quit/nick change).
     pub(crate) fn unregister_external_nick(&mut self, nick: &str) {
-        self.known_nicks.remove(nick);
+        self.external_nicks.remove(nick);
     }
 
     /// Introduce a pseudoclient for a Discord user.
@@ -368,7 +403,9 @@ impl PseudoclientManager {
             .get_or_create(discord_user_id)
             .to_string();
         let base_nick = sanitize_nick(username);
-        let nick = resolve_nick(&base_nick, discord_user_id, &uid, &self.known_nicks);
+        let nick = resolve_nick_with(&base_nick, discord_user_id, &uid, |n| {
+            self.is_nick_taken(n, None)
+        });
 
         let state = PseudoclientState {
             discord_user_id,
@@ -384,7 +421,6 @@ impl PseudoclientManager {
             went_offline_at: (presence == DiscordPresence::Offline).then_some(timestamp),
         };
 
-        self.known_nicks.insert(&nick);
         self.nick_to_discord
             .insert(nick.to_ascii_lowercase(), discord_user_id);
         self.uid_to_discord.insert(uid, discord_user_id);
@@ -403,15 +439,14 @@ impl PseudoclientManager {
         _reason: &str,
     ) -> Option<PseudoclientState> {
         let state = self.by_discord_id.remove(&discord_user_id)?;
-        self.known_nicks.remove(&state.nick);
         self.nick_to_discord
             .remove(&state.nick.to_ascii_lowercase());
         self.uid_to_discord.remove(&state.uid);
         Some(state)
     }
 
-    /// Ensure a pseudoclient is in a channel.  Returns `JoinChannel` if
-    /// they weren't already in it, `None` if they were (or don't exist).
+    /// Ensure a pseudoclient is in a channel (case-insensitive check).
+    /// Returns `JoinChannel` if they were not already in it, `None` otherwise.
     pub(crate) fn ensure_in_channel(
         &mut self,
         discord_user_id: u64,
@@ -419,7 +454,11 @@ impl PseudoclientManager {
         timestamp: u64,
     ) -> Option<S2SCommand> {
         let state = self.by_discord_id.get_mut(&discord_user_id)?;
-        if state.channels.iter().any(|c| c == channel) {
+        if state
+            .channels
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(channel))
+        {
             return None;
         }
         let uid = state.uid.clone();
@@ -431,52 +470,24 @@ impl PseudoclientManager {
         })
     }
 
-    /// Part a pseudoclient from a channel.
+    /// Remove a channel from a pseudoclient's membership list (case-insensitive)
+    /// without quitting the pseudoclient.
     ///
-    /// Returns `PartResult::Part` with the PART line, `PartResult::Quit` if
-    /// the pseudoclient has no remaining channels, or `PartResult::NotFound`
-    /// if the pseudoclient doesn't exist or isn't in the channel.
-    pub(crate) fn part_channel(
-        &mut self,
-        discord_user_id: u64,
-        channel: &str,
-        reason: &str,
-    ) -> PartResult {
-        let Some(state) = self.by_discord_id.get_mut(&discord_user_id) else {
-            return PartResult::NotFound;
-        };
-
-        let Some(idx) = state.channels.iter().position(|c| c == channel) else {
-            return PartResult::NotFound;
-        };
-
-        state.channels.swap_remove(idx);
-
-        if state.channels.is_empty() {
-            // No remaining channels — quit the pseudoclient entirely
-            let uid = state.uid.clone();
-            let nick = state.nick.clone();
-            self.by_discord_id.remove(&discord_user_id);
-            self.known_nicks.remove(&nick);
-            self.nick_to_discord.remove(&nick.to_ascii_lowercase());
-            self.uid_to_discord.remove(&uid);
-            PartResult::Quit(IrcMessage {
-                tags: vec![],
-                prefix: Some(uid),
-                command: IrcCommand::Quit {
-                    reason: reason.to_string(),
-                },
-            })
-        } else {
-            PartResult::Part(IrcMessage {
-                tags: vec![],
-                prefix: Some(state.uid.clone()),
-                command: IrcCommand::Part {
-                    channel: channel.to_string(),
-                    reason: Some(reason.to_string()),
-                },
-            })
-        }
+    /// Used for inbound `PART`/`KICK` events (under lazy membership, a
+    /// pseudoclient remains connected on IRC with zero channels) and for config
+    /// reloads that remove a bridged channel. Returns the removed channel name
+    /// if the pseudoclient was a member.
+    pub(crate) fn remove_channel(&mut self, discord_user_id: u64, channel: &str) -> Option<String> {
+        let state = self.by_discord_id.get_mut(&discord_user_id)?;
+        let idx = state
+            .channels
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(channel))?;
+        let removed = state.channels.swap_remove(idx);
+        state
+            .channel_last_active
+            .retain(|ch, _| !ch.eq_ignore_ascii_case(channel));
+        Some(removed)
     }
 
     /// Handle an SVSNICK: update the nick in all state maps.
@@ -492,11 +503,9 @@ impl PseudoclientManager {
         };
 
         let old_nick = state.nick.clone();
-        self.known_nicks.remove(&old_nick);
         self.nick_to_discord.remove(&old_nick.to_ascii_lowercase());
 
         state.nick = new_nick.to_string();
-        self.known_nicks.insert(new_nick);
         self.nick_to_discord
             .insert(new_nick.to_ascii_lowercase(), discord_user_id);
 
@@ -531,24 +540,27 @@ impl PseudoclientManager {
         self.by_discord_id.get(discord_id)
     }
 
-    /// Check if a UID belongs to one of our pseudoclients.
+    /// Check if a UID belongs to one of our active pseudoclients.
     #[must_use]
     pub(crate) fn is_our_uid(&self, uid: &str) -> bool {
         self.uid_to_discord.contains_key(uid)
     }
 
-    /// Clear all registered external nicks. Called on link loss — the nicks
-    /// will be re-registered from the burst on the next connection.
+    /// Check if a UID originates from our server SID (including recently
+    /// killed or quit pseudoclients for loop prevention).
+    #[must_use]
+    pub(crate) fn is_our_sid_uid(&self, uid: &str) -> bool {
+        uid.starts_with(self.our_sid()) || self.uid_to_discord.contains_key(uid)
+    }
+
+    /// Clear all registered external nicks. Called on link loss — external
+    /// nicks will be re-registered from the burst on the next connection.
     pub(crate) fn clear_external_nicks(&mut self) {
-        self.known_nicks = NickSet::new();
-        // Re-add our own pseudoclient nicks so they're still tracked.
-        for state in self.by_discord_id.values() {
-            self.known_nicks.insert(&state.nick);
-        }
+        self.external_nicks = NickSet::new();
     }
 
     /// Clear the cached UID assignment for a Discord user so the next
-    /// introduction allocates a fresh UID.  Used after KILL to avoid
+    /// introduction allocates a fresh UID. Used after KILL to avoid
     /// UID collisions with the recently-killed UID.
     pub(crate) fn forget_uid(&mut self, discord_user_id: u64) {
         self.uid_generator.forget(discord_user_id);
@@ -566,26 +578,51 @@ impl PseudoclientManager {
     }
 
     /// Remove a pseudoclient entry that was previously marked with
-    /// `mark_needs_reintroduce`.  Unlike `quit`, this does NOT touch
-    /// `known_nicks` — those were already cleaned up when the pseudoclient
-    /// was marked.
+    /// `mark_needs_reintroduce`.
     pub(crate) fn remove_marked(&mut self, discord_user_id: u64) -> Option<PseudoclientState> {
         self.by_discord_id.remove(&discord_user_id)
     }
 
-    /// Clear all `needs_reintroduce` flags (e.g. on `LinkDown`; a fresh
-    /// connection starts clean; all pseudoclients will be burst normally).
+    /// Restore all `needs_reintroduce` entries (e.g. on `LinkDown`) with fresh
+    /// UIDs, re-resolved nicks, and consistent lookup maps so the next `LinkUp`
+    /// burst re-introduces them cleanly.
     pub(crate) fn clear_needs_reintroduce(&mut self) {
-        for state in self.by_discord_id.values_mut() {
-            state.needs_reintroduce = false;
+        let pending_ids: Vec<u64> = self
+            .by_discord_id
+            .values()
+            .filter(|s| s.needs_reintroduce)
+            .map(|s| s.discord_user_id)
+            .collect();
+
+        for discord_id in pending_ids {
+            let Some(username) = self
+                .by_discord_id
+                .get(&discord_id)
+                .map(|s| s.username.clone())
+            else {
+                continue;
+            };
+            let uid = self.uid_generator.get_or_create(discord_id).to_string();
+            let base_nick = sanitize_nick(&username);
+            let nick = resolve_nick_with(&base_nick, discord_id, &uid, |n| {
+                self.is_nick_taken(n, None)
+            });
+            if let Some(state) = self.by_discord_id.get_mut(&discord_id) {
+                state.uid.clone_from(&uid);
+                state.nick.clone_from(&nick);
+                state.needs_reintroduce = false;
+                self.uid_to_discord.insert(uid, discord_id);
+                self.nick_to_discord
+                    .insert(nick.to_ascii_lowercase(), discord_id);
+            }
         }
     }
 
     /// Mark a pseudoclient as needing reintroduction after a KILL.
     ///
     /// The entry stays in PM (the user is still desired) but the old UID
-    /// is dead on the network.  `produce_burst_commands` will skip entries
-    /// with this flag.  The orchestrator clears the flag after reintroduction.
+    /// is dead on the network. `produce_burst_commands` will skip entries
+    /// with this flag. The orchestrator clears the flag after reintroduction.
     pub(crate) fn mark_needs_reintroduce(&mut self, discord_user_id: u64) {
         if let Some(state) = self.by_discord_id.get_mut(&discord_user_id) {
             state.needs_reintroduce = true;
@@ -593,15 +630,14 @@ impl PseudoclientManager {
             self.nick_to_discord
                 .remove(&state.nick.to_ascii_lowercase());
             self.uid_to_discord.remove(&state.uid);
-            self.known_nicks.remove(&state.nick);
         }
     }
 
     /// Rename a pseudoclient after a Discord username change.
     ///
-    /// Sanitises the new username, resolves collisions against `known_nicks`,
-    /// and updates all internal maps.  Returns `Some((old_nick, new_nick))` if
-    /// the nick actually changed, `None` if the user doesn't exist or the
+    /// Sanitises the new username, resolves collisions, and updates all
+    /// internal maps. Returns `Some((old_nick, new_nick))` if the nick
+    /// actually changed, `None` if the user does not exist or the
     /// username/nick is unchanged.
     pub(crate) fn rename(
         &mut self,
@@ -614,23 +650,14 @@ impl PseudoclientManager {
         }
 
         let old_nick = state.nick.clone();
+        let old_lower = old_nick.to_ascii_lowercase();
         let uid = state.uid.clone();
 
-        // Resolve the new nick without our own nick in known_nicks (to
-        // avoid treating our current nick as a collision with ourselves).
-        self.known_nicks.remove(&old_nick);
-        let new_nick = resolve_nick(
-            &sanitize_nick(new_username),
-            discord_user_id,
-            &uid,
-            &self.known_nicks,
-        );
-        // Always re-register a nick — either the old one (unchanged) or
-        // the new one.  This avoids a remove-then-maybe-restore pattern.
-        self.known_nicks.insert(&new_nick);
+        let new_nick =
+            resolve_nick_with(&sanitize_nick(new_username), discord_user_id, &uid, |n| {
+                self.is_nick_taken(n, Some(&old_lower))
+            });
 
-        // Update stored state.  The entry is guaranteed to exist because
-        // we checked it at the top and haven't removed it.
         let state = self.by_discord_id.get_mut(&discord_user_id)?;
         state.username = new_username.to_string();
 
@@ -638,8 +665,7 @@ impl PseudoclientManager {
             return None;
         }
 
-        // Update nick maps: remove old, insert new.
-        self.nick_to_discord.remove(&old_nick.to_ascii_lowercase());
+        self.nick_to_discord.remove(&old_lower);
         self.nick_to_discord
             .insert(new_nick.to_ascii_lowercase(), discord_user_id);
         state.nick.clone_from(&new_nick);
@@ -690,26 +716,12 @@ impl PseudoclientManager {
     }
 }
 
-/// Result of `part_channel`.
-#[derive(Debug, PartialEq)]
-pub(crate) enum PartResult {
-    /// Pseudoclient parted but remains in other channels.
-    Part(IrcMessage),
-    /// Pseudoclient had no remaining channels and was quit.
-    Quit(IrcMessage),
-    /// Pseudoclient not found or not in that channel.
-    NotFound,
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
-    /// Size of the base-36 6-character UID space (36^6).
-    const UID_SPACE: u64 = 36u64.pow(6);
-
     use super::*;
 
     // -------------------------------------------------------------------
@@ -840,6 +852,22 @@ mod tests {
         nicks.insert("alicedeadbeef");
         let result = resolve_nick("alice", 0xDEAD_BEEF, "0D0ABCDEF", &nicks);
         assert_eq!(result, "dABCDEF");
+
+        // When the UID nick itself is taken by an external user, append `_` up
+        // to the 30-char nick cap.
+        nicks.insert("dABCDEF");
+        let result2 = resolve_nick("alice", 0xDEAD_BEEF, "0D0ABCDEF", &nicks);
+        assert_eq!(result2, "dABCDEF_");
+
+        // Fill every length up to 30 chars to verify the cap is strictly < 30
+        // (i.e. final length is 30, never 31).
+        let mut cand = "dABCDEF".to_string();
+        while cand.len() <= 30 {
+            nicks.insert(&cand);
+            cand.push('_');
+        }
+        let capped = resolve_nick("alice", 0xDEAD_BEEF, "0D0ABCDEF", &nicks);
+        assert_eq!(capped.len(), 30, "fallback nick must stop at 30 chars");
     }
 
     #[test]
@@ -1193,11 +1221,11 @@ mod tests {
     }
 
     // -------------------------------------------------------------------
-    // PseudoclientManager — join/part channel
+    // PseudoclientManager — join/remove channel
     // -------------------------------------------------------------------
 
     #[test]
-    fn part_channel_with_remaining() {
+    fn remove_channel_with_remaining() {
         let mut mgr = make_manager();
         mgr.introduce(
             100,
@@ -1207,50 +1235,24 @@ mod tests {
             1000,
             DiscordPresence::Online,
         );
-        let result = mgr.part_channel(100, "#a", "Bridge channel removed");
-        let PartResult::Part(ref msg) = result else {
-            panic!("expected Part, got {result:?}");
-        };
-        assert_eq!(
-            msg.command,
-            IrcCommand::Part {
-                channel: "#a".to_string(),
-                reason: Some("Bridge channel removed".to_string()),
-            }
-        );
-        // Still in #b
-        assert!(mgr.get_by_discord_id(100).is_some());
-    }
-
-    #[test]
-    fn part_channel_last_channel_quits() {
-        let mut mgr = make_manager();
-        mgr.introduce(
-            100,
-            "alice",
-            "Alice",
-            &["#a".to_string()],
-            1000,
-            DiscordPresence::Online,
-        );
-        let result = mgr.part_channel(100, "#a", "Bridge channel removed");
-        let PartResult::Quit(ref msg) = result else {
-            panic!("expected Quit, got {result:?}");
-        };
+        mgr.record_activity(100, "#a", 1001);
+        mgr.record_activity(100, "#b", 1002);
+        assert_eq!(mgr.remove_channel(100, "#A"), Some("#a".to_string()));
+        let state = mgr.get_by_discord_id(100).unwrap();
+        assert_eq!(state.channels, vec!["#b"]);
         assert!(
-            matches!(&msg.command, IrcCommand::Quit { reason } if reason == "Bridge channel removed")
+            !state.channel_last_active.contains_key("#a"),
+            "removed channel activity should be dropped"
         );
-        assert!(mgr.get_by_discord_id(100).is_none());
+        assert_eq!(
+            state.channel_last_active.get("#b"),
+            Some(&1002),
+            "remaining channel activity should be preserved"
+        );
     }
 
     #[test]
-    fn part_channel_not_found() {
-        let mut mgr = make_manager();
-        assert_eq!(mgr.part_channel(999, "#a", "bye"), PartResult::NotFound);
-    }
-
-    #[test]
-    fn part_channel_not_in_channel() {
+    fn remove_channel_last_channel_keeps_pseudoclient() {
         let mut mgr = make_manager();
         mgr.introduce(
             100,
@@ -1260,7 +1262,30 @@ mod tests {
             1000,
             DiscordPresence::Online,
         );
-        assert_eq!(mgr.part_channel(100, "#b", "bye"), PartResult::NotFound);
+        assert_eq!(mgr.remove_channel(100, "#a"), Some("#a".to_string()));
+        let state = mgr.get_by_discord_id(100).unwrap();
+        assert!(state.channels.is_empty(), "channels should be empty");
+        assert!(mgr.is_our_uid(&state.uid));
+    }
+
+    #[test]
+    fn remove_channel_not_found() {
+        let mut mgr = make_manager();
+        assert_eq!(mgr.remove_channel(999, "#a"), None);
+    }
+
+    #[test]
+    fn remove_channel_not_in_channel() {
+        let mut mgr = make_manager();
+        mgr.introduce(
+            100,
+            "alice",
+            "Alice",
+            &["#a".to_string()],
+            1000,
+            DiscordPresence::Online,
+        );
+        assert_eq!(mgr.remove_channel(100, "#b"), None);
     }
 
     // -------------------------------------------------------------------
@@ -1511,6 +1536,62 @@ mod tests {
         assert_eq!(
             UidGenerator::encode_counter(1),
             UidGenerator::encode_counter(UID_SPACE + 1)
+        );
+    }
+
+    #[test]
+    fn sanitize_nick_prefixes_leading_hyphen() {
+        let nick = sanitize_nick("-alice");
+        assert!(
+            !nick.starts_with('-'),
+            "IRC nick must not start with '-': {nick:?}"
+        );
+        assert_eq!(nick, "d-alice");
+    }
+
+    #[test]
+    fn clear_needs_reintroduce_restores_uid_and_nick_lookup_maps() {
+        let mut pm = PseudoclientManager::new("0D0", "discord");
+        pm.introduce(
+            42,
+            "alice",
+            "Alice",
+            &["#gen".into()],
+            100,
+            DiscordPresence::Online,
+        );
+        pm.mark_needs_reintroduce(42);
+        pm.forget_uid(42);
+
+        pm.clear_needs_reintroduce();
+
+        let state = pm.get_by_discord_id(42).expect("user must remain in PM");
+        assert!(!state.needs_reintroduce);
+        assert!(
+            pm.is_our_uid(&state.uid),
+            "UID lookup map must contain restored UID"
+        );
+        assert!(
+            pm.get_by_nick(&state.nick).is_some(),
+            "nick lookup map must contain restored nick"
+        );
+    }
+
+    #[test]
+    fn external_nick_unregister_never_deletes_live_pseudoclient_nick() {
+        let mut pm = PseudoclientManager::new("0D0", "discord");
+        pm.introduce(1, "alice", "Alice", &[], 100, DiscordPresence::Online);
+        pm.register_external_nick("alice");
+        pm.unregister_external_nick("alice");
+
+        // Second Discord user named "alice" must still collide with user 1.
+        let s2 = pm
+            .introduce(2, "alice", "Alice 2", &[], 100, DiscordPresence::Online)
+            .unwrap();
+        assert_ne!(
+            s2.nick.to_ascii_lowercase(),
+            "alice",
+            "second pseudoclient must not steal live pseudoclient's nick"
         );
     }
 }

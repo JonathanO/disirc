@@ -15,6 +15,10 @@ use crate::pseudoclients::{PseudoclientManager, PseudoclientState};
 pub(crate) struct IrcState {
     /// uid → current nick for every non-pseudoclient IRC user.
     nicks: std::collections::HashMap<String, String>,
+    /// uid → server SID owning that user (for `SQUIT` cleanup).
+    user_servers: std::collections::HashMap<String, String>,
+    /// server name (lowercased) → server SID (for resolving `SQUIT <servername>`).
+    servers: std::collections::HashMap<String, String>,
     /// channel name (lowercased) → creation timestamp.
     channel_ts: std::collections::HashMap<String, u64>,
 }
@@ -29,10 +33,9 @@ impl IrcState {
     /// Look up the UID for a nick (case-insensitive).
     #[must_use]
     pub(crate) fn uid_of_nick(&self, nick: &str) -> Option<&str> {
-        let lower = nick.to_ascii_lowercase();
         self.nicks
             .iter()
-            .find(|(_, n)| n.to_ascii_lowercase() == lower)
+            .find(|(_, n)| n.eq_ignore_ascii_case(nick))
             .map(|(uid, _)| uid.as_str())
     }
 
@@ -45,6 +48,8 @@ impl IrcState {
     /// Reset all tracked state (call on link loss).
     pub(crate) fn reset(&mut self) {
         self.nicks.clear();
+        self.user_servers.clear();
+        self.servers.clear();
         self.channel_ts.clear();
     }
 }
@@ -70,8 +75,14 @@ pub(crate) fn apply_irc_event(
             state.reset();
         }
 
-        S2SEvent::UserIntroduced { uid, nick, .. } => {
+        S2SEvent::UserIntroduced {
+            uid,
+            nick,
+            server_sid,
+            ..
+        } => {
             state.nicks.insert(uid.clone(), nick.clone());
+            state.user_servers.insert(uid.clone(), server_sid.clone());
             // Track external nicks so pseudoclient introduction can avoid
             // nick collisions with real IRC users.
             if !pm.is_our_uid(uid) {
@@ -92,6 +103,7 @@ pub(crate) fn apply_irc_event(
         }
 
         S2SEvent::UserQuit { uid, .. } => {
+            state.user_servers.remove(uid);
             if let Some(nick) = state.nicks.remove(uid)
                 && !pm.is_our_uid(uid)
             {
@@ -101,9 +113,6 @@ pub(crate) fn apply_irc_event(
 
         S2SEvent::UserKilled { uid, reason, .. } => {
             if let Some(ps) = pm.get_by_uid(uid) {
-                // One of our pseudoclients — mark for reintroduction.
-                // The PM entry is kept; the orchestrator decides whether
-                // to reintroduce immediately or defer to BurstComplete.
                 let discord_id = ps.discord_user_id;
                 tracing::debug!(
                     uid = %uid,
@@ -115,51 +124,84 @@ pub(crate) fn apply_irc_event(
                 pm.mark_needs_reintroduce(discord_id);
                 pm.forget_uid(discord_id);
             } else {
-                // External IRC user — remove from nick map.
                 tracing::debug!(uid = %uid, reason = %reason, "external user killed");
+                state.user_servers.remove(uid);
                 if let Some(nick) = state.nicks.remove(uid) {
                     pm.unregister_external_nick(&nick);
                 }
             }
         }
 
+        S2SEvent::ServerIntroduced { sid, name } => {
+            state.servers.insert(name.to_lowercase(), sid.clone());
+        }
+
+        S2SEvent::ServerQuit { sid, .. } => {
+            // UnrealIRCd sends the server name in SQUIT; resolve it to a SID
+            // if known, or match directly if a SID was given.
+            let target_sid = state
+                .servers
+                .remove(&sid.to_lowercase())
+                .unwrap_or_else(|| sid.clone());
+            let split_uids: Vec<String> = state
+                .user_servers
+                .iter()
+                .filter(|(_, srv)| srv.eq_ignore_ascii_case(&target_sid))
+                .map(|(uid, _)| uid.clone())
+                .collect();
+            for uid in split_uids {
+                state.user_servers.remove(&uid);
+                if let Some(nick) = state.nicks.remove(&uid)
+                    && !pm.is_our_uid(&uid)
+                {
+                    pm.unregister_external_nick(&nick);
+                }
+            }
+        }
+
         S2SEvent::ChannelBurst { channel, ts, .. } => {
+            // IRC TS6/UnrealIRCd channel merges always adopt the lower (older) TS.
             state
                 .channel_ts
                 .entry(channel.to_lowercase())
+                .and_modify(|cur| *cur = (*cur).min(*ts))
                 .or_insert(*ts);
         }
 
         S2SEvent::NickForced { uid, new_nick } => {
-            // Update our nick map for external users.
+            if let Some(old_nick) = state.nicks.get(uid)
+                && !pm.is_our_uid(uid)
+            {
+                pm.unregister_external_nick(old_nick);
+                pm.register_external_nick(new_nick);
+            }
             if let Some(entry) = state.nicks.get_mut(uid) {
                 entry.clone_from(new_nick);
             }
-            // If the target is one of our pseudoclients, update its internal state.
             pm.apply_svsnick(uid, new_nick);
         }
 
         S2SEvent::UserParted { uid, channel, .. } => {
-            // If one of our pseudoclients was parted, update its channel list.
+            // Under lazy membership, parting a channel leaves the pseudoclient
+            // connected on IRC; only update its channel list.
             let did = pm.get_by_uid(uid).map(|s| s.discord_user_id);
             if let Some(did) = did {
-                pm.part_channel(did, channel, "");
+                pm.remove_channel(did, channel);
             }
         }
 
         S2SEvent::UserKicked { uid, channel, .. } => {
-            // If one of our pseudoclients was kicked, update its channel list.
+            // Kicking from a channel leaves the pseudoclient connected on IRC;
+            // only update its channel list.
             let did = pm.get_by_uid(uid).map(|s| s.discord_user_id);
             if let Some(did) = did {
-                pm.part_channel(did, channel, "");
+                pm.remove_channel(did, channel);
             }
         }
 
         // These events require no IrcState / PseudoclientManager update.
         S2SEvent::LinkUp
         | S2SEvent::BurstComplete
-        | S2SEvent::ServerIntroduced { .. }
-        | S2SEvent::ServerQuit { .. }
         | S2SEvent::MessageReceived { .. }
         | S2SEvent::NoticeReceived { .. }
         | S2SEvent::AwaySet { .. }
@@ -233,14 +275,20 @@ pub(crate) fn apply_discord_event(
                 discord_state
                     .display_names
                     .insert(member.user_id, member.display_name.clone());
-                if !member.presence.is_non_offline() {
+                let is_bot = member.user_id == *bot_user_id;
+                if !is_bot && !member.presence.is_non_offline() {
                     continue;
                 }
                 // All pseudoclients use lazy channel membership (join on
-                // first message).  The bridge bot is an exception — it
-                // joins all bridged channels for S2S message routing.
-                let is_bot = member.user_id == *bot_user_id;
+                // first message). The bridge bot is an exception — it
+                // always introduces as Online and joins all bridged channels
+                // for S2S message routing.
                 let intro_channels = if is_bot { &channels[..] } else { &[] };
+                let intro_presence = if is_bot {
+                    DiscordPresence::Online
+                } else {
+                    member.presence
+                };
                 cmds.extend(introduce_pseudoclient(
                     pm,
                     irc_state,
@@ -248,7 +296,7 @@ pub(crate) fn apply_discord_event(
                     &member.username,
                     &member.display_name,
                     intro_channels,
-                    member.presence,
+                    intro_presence,
                     now_ts,
                 ));
                 // On reload, the bot may already be introduced but needs
@@ -284,6 +332,13 @@ pub(crate) fn apply_discord_event(
         } => {
             discord_state.display_names.remove(user_id);
             if let Some(state) = pm.quit(*user_id, "Left Discord") {
+                if state.needs_reintroduce {
+                    tracing::debug!(
+                        user_id,
+                        "MemberRemoved — removed dead pseudoclient without QUIT"
+                    );
+                    return vec![];
+                }
                 tracing::debug!(user_id, uid = %state.uid, "MemberRemoved — quitting pseudoclient");
                 return vec![S2SCommand::QuitUser {
                     uid: state.uid,
@@ -317,6 +372,7 @@ pub(crate) fn apply_discord_event(
             // Skip entries marked needs_reintroduce — they're not on IRC.
             if let Some(s) = pm.get_by_discord_id(*user_id) {
                 let needs_reintroduce = s.needs_reintroduce;
+                let old_presence = s.presence;
                 let uid = s.uid.clone();
 
                 // Always keep stored state current (presence, username,
@@ -357,15 +413,16 @@ pub(crate) fn apply_discord_event(
                     });
                 }
 
-                // Append the AWAY command derived from the just-updated
-                // stored presence — away_command is the single source of
-                // truth for presence→AWAY text.  Online (`None`) clears.
-                match pm
-                    .get_by_discord_id(*user_id)
-                    .and_then(PseudoclientState::away_command)
-                {
-                    Some(away) => cmds.push(away),
-                    None => cmds.push(S2SCommand::ClearAway { uid }),
+                // Only emit AWAY/ClearAway when presence actually changed,
+                // avoiding IRC floods on activity/game updates.
+                if old_presence != *presence {
+                    match pm
+                        .get_by_discord_id(*user_id)
+                        .and_then(PseudoclientState::away_command)
+                    {
+                        Some(away) => cmds.push(away),
+                        None => cmds.push(S2SCommand::ClearAway { uid }),
+                    }
                 }
                 return cmds;
             }
@@ -709,12 +766,12 @@ mod tests {
                 reason: None,
             },
         );
-        // Parting the only channel removes the pseudoclient entirely
-        // (PseudoclientManager::part_channel returns Quit when no channels remain).
-        assert!(
-            pm.get_by_discord_id(77).is_none(),
-            "pseudoclient should have been quit after parting its only channel"
-        );
+        // Parting the only channel removes the channel while keeping the
+        // pseudoclient connected on IRC (lazy membership).
+        let ps = pm
+            .get_by_discord_id(77)
+            .expect("pseudoclient must stay in PM after parting a channel");
+        assert!(ps.channels.is_empty(), "channels should be empty");
     }
 
     #[test]
@@ -741,11 +798,12 @@ mod tests {
                 reason: "test".to_string(),
             },
         );
-        // Kicking from the only channel removes the pseudoclient entirely.
-        assert!(
-            pm.get_by_discord_id(88).is_none(),
-            "pseudoclient should have been quit after being kicked from its only channel"
-        );
+        // Kicking from the only channel removes the channel while keeping the
+        // pseudoclient connected on IRC.
+        let ps = pm
+            .get_by_discord_id(88)
+            .expect("pseudoclient must stay in PM after kick");
+        assert!(ps.channels.is_empty(), "channels should be empty");
     }
 
     #[test]
@@ -1836,5 +1894,66 @@ mod tests {
             .filter(|c| matches!(c, S2SCommand::IntroduceUser { .. }))
             .count();
         assert_eq!(introduce_count, 2, "both members should be introduced");
+    }
+
+    #[test]
+    fn server_quit_and_nick_forced_update_pm_external_nicks() {
+        let mut irc = IrcState::default();
+        let mut pm = make_pm();
+
+        apply_irc_event(
+            &mut irc,
+            &mut pm,
+            &S2SEvent::ServerIntroduced {
+                sid: "009".into(),
+                name: "leaf.example.net".into(),
+            },
+        );
+        apply_irc_event(
+            &mut irc,
+            &mut pm,
+            &S2SEvent::UserIntroduced {
+                uid: "009USER01".into(),
+                nick: "extold".into(),
+                ident: "u".into(),
+                host: "h".into(),
+                server_sid: "009".into(),
+                realname: "r".into(),
+            },
+        );
+        // External SVSNICK should release `extold` and reserve `extnew`.
+        apply_irc_event(
+            &mut irc,
+            &mut pm,
+            &S2SEvent::NickForced {
+                uid: "009USER01".into(),
+                new_nick: "extnew".into(),
+            },
+        );
+        let p1 = pm
+            .introduce(1, "extold", "ExtOld", &[], 10, DiscordPresence::Online)
+            .unwrap();
+        assert_eq!(p1.nick, "extold", "extold should be freed after SVSNICK");
+        let p2 = pm
+            .introduce(2, "extnew", "ExtNew", &[], 10, DiscordPresence::Online)
+            .unwrap();
+        assert_ne!(
+            p2.nick, "extnew",
+            "extnew should collide with external user after SVSNICK"
+        );
+
+        // SQUIT should release `extnew` from external_nicks.
+        apply_irc_event(
+            &mut irc,
+            &mut pm,
+            &S2SEvent::ServerQuit {
+                sid: "leaf.example.net".into(),
+                reason: "split".into(),
+            },
+        );
+        let p3 = pm
+            .introduce(3, "extnew", "ExtNew2", &[], 10, DiscordPresence::Online)
+            .unwrap();
+        assert_eq!(p3.nick, "extnew", "extnew should be freed after SQUIT");
     }
 }

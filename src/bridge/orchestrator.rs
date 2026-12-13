@@ -193,6 +193,7 @@ impl BridgeState {
                         cmd_count = cmds.len(),
                         "deferred reintroduce after BurstComplete"
                     );
+                    self.kill_cooldowns.insert(discord_id, now_ts);
                     output.irc_commands.extend(cmds);
                 }
             }
@@ -318,7 +319,7 @@ impl BridgeState {
     }
 
     /// Remove a killed pseudoclient and reintroduce with a fresh UID and
-    /// re-resolved nick.  Returns the IRC commands for the new introduction.
+    /// re-resolved nick while preserving activity and offline timestamps.
     fn reintroduce_killed(&mut self, discord_id: u64, now_ts: u64) -> Vec<S2SCommand> {
         let Some(ps) = self.pm.get_by_discord_id(discord_id) else {
             return vec![];
@@ -327,6 +328,9 @@ impl BridgeState {
         let display_name = ps.display_name.clone();
         let channels = ps.channels.clone();
         let presence = ps.presence;
+        let last_active = ps.last_active;
+        let channel_last_active = ps.channel_last_active.clone();
+        let went_offline_at = ps.went_offline_at;
 
         if ps.needs_reintroduce {
             self.pm.remove_marked(discord_id);
@@ -334,7 +338,7 @@ impl BridgeState {
             self.pm.quit(discord_id, "Killed");
         }
 
-        introduce_pseudoclient(
+        let cmds = introduce_pseudoclient(
             &mut self.pm,
             &self.irc_state,
             discord_id,
@@ -343,7 +347,13 @@ impl BridgeState {
             &channels,
             presence,
             now_ts,
-        )
+        );
+        if let Some(new_ps) = self.pm.get_by_discord_id_mut(discord_id) {
+            new_ps.last_active = last_active;
+            new_ps.channel_last_active = channel_last_active;
+            new_ps.went_offline_at = went_offline_at;
+        }
+        cmds
     }
 
     /// Handle a Discord event.  Returns commands to send to IRC and Discord.
@@ -383,83 +393,94 @@ impl BridgeState {
             self.bot_user_id = *bot_user_id;
         }
 
-        // Route Discord messages to IRC (only when link is ready — messages
-        // arriving while the link is down are dropped).
-        if self.link_phase == LinkPhase::Ready {
-            if let DiscordEvent::MessageReceived {
-                channel_id,
-                author_id,
+        // Route Discord messages to IRC. State updates (display_name, on-demand
+        // pseudoclient creation, channel membership) happen even while the link
+        // is NotReady, while IRC commands are emitted only when Ready.
+        if let DiscordEvent::MessageReceived {
+            channel_id,
+            author_id,
+            author_name,
+            author_display_name,
+            content,
+            attachments,
+            timestamp,
+        } = event
+        {
+            if !author_display_name.is_empty() {
+                self.discord_state
+                    .display_names
+                    .insert(*author_id, author_display_name.clone());
+            }
+            let resolver = BridgeDiscordResolver {
+                discord_state: &self.discord_state,
+            };
+            let cmds = route_discord_to_irc(
+                &mut self.pm,
+                &self.bridge_map,
+                &self.irc_state,
+                *channel_id,
+                *author_id,
                 author_name,
                 author_display_name,
                 content,
                 attachments,
-                timestamp,
-            } = event
-            {
-                let resolver = BridgeDiscordResolver {
-                    discord_state: &self.discord_state,
-                };
-                let cmds = route_discord_to_irc(
-                    &mut self.pm,
-                    &self.bridge_map,
-                    &self.irc_state,
-                    *channel_id,
-                    *author_id,
-                    author_name,
-                    author_display_name,
-                    content,
-                    attachments,
-                    *timestamp,
-                    now_ts,
-                    &resolver,
-                );
-                if !cmds.is_empty() {
-                    self.state_dirty = true;
-                }
+                *timestamp,
+                now_ts,
+                &resolver,
+            );
+            if !cmds.is_empty() {
+                self.state_dirty = true;
+            }
+            if self.link_phase == LinkPhase::Ready {
                 output.irc_commands.extend(cmds);
             }
+        }
 
-            // Route Discord DMs to IRC.
-            if let DiscordEvent::DmReceived {
+        // Route Discord DMs to IRC (only when link is ready).
+        if self.link_phase == LinkPhase::Ready
+            && let DiscordEvent::DmReceived {
                 author_id,
                 content,
                 referenced_content,
                 timestamp,
                 ..
             } = event
-                && self.config.pseudoclients.dm_bridging
-            {
-                let resolver = BridgeDiscordResolver {
-                    discord_state: &self.discord_state,
-                };
-                match route_dm_to_irc(
-                    &self.pm,
-                    &self.irc_state,
-                    *author_id,
-                    content,
-                    referenced_content.as_deref(),
-                    &resolver,
-                ) {
-                    DmRouteResult::Relay {
-                        from_uid,
-                        target_uid,
-                        text,
-                    } => {
+            && self.config.pseudoclients.dm_bridging
+        {
+            let resolver = BridgeDiscordResolver {
+                discord_state: &self.discord_state,
+            };
+            match route_dm_to_irc(
+                &self.pm,
+                &self.irc_state,
+                *author_id,
+                content,
+                referenced_content.as_deref(),
+                &resolver,
+            ) {
+                DmRouteResult::Relay {
+                    from_uid,
+                    target_uid,
+                    lines,
+                } => {
+                    if !lines.is_empty() {
                         self.pm.record_global_activity(*author_id, now_ts);
                         self.state_dirty = true;
-                        output.irc_commands.push(S2SCommand::SendMessage {
-                            from_uid,
-                            target: target_uid,
-                            text,
-                            timestamp: *timestamp,
-                        });
+                        for line in lines {
+                            output.irc_commands.push(S2SCommand::SendMessage {
+                                from_uid: from_uid.clone(),
+                                target: target_uid.clone(),
+                                text: line,
+                                timestamp: *timestamp,
+                            });
+                        }
                     }
-                    DmRouteResult::Error(msg) => {
-                        output.discord_commands.push(DiscordCommand::SendBotDm {
-                            recipient_user_id: *author_id,
-                            text: msg,
-                        });
-                    }
+                }
+                DmRouteResult::Error(msg) => {
+                    output.discord_commands.push(DiscordCommand::SendBotDm {
+                        recipient_user_id: *author_id,
+                        text: msg,
+                    });
                 }
             }
         }
@@ -479,8 +500,12 @@ impl BridgeState {
             output.irc_commands.extend(cmds);
         }
 
-        // Apply persisted state for any users that were just introduced.
-        output.irc_commands.extend(self.apply_seeds(event, now_ts));
+        // Apply persisted state for any seeded users referenced by this event;
+        // only forward IRC commands when the link is ready.
+        let seed_cmds = self.apply_seeds(event, now_ts);
+        if self.link_phase == LinkPhase::Ready {
+            output.irc_commands.extend(seed_cmds);
+        }
 
         output
     }
@@ -558,17 +583,24 @@ impl BridgeState {
             }
         }
 
+        let mut changed = false;
+        let ready = self.link_phase == LinkPhase::Ready;
+
         // Apply PARTs.
         for (discord_id, channel) in parts {
             if let Some(ps) = self.pm.get_by_discord_id_mut(discord_id) {
                 let uid = ps.uid.clone();
-                ps.channels.retain(|c| c != &channel);
-                ps.channel_last_active.remove(&channel);
-                output.irc_commands.push(S2SCommand::PartChannel {
-                    uid,
-                    channel,
-                    reason: Some("Idle timeout".to_string()),
-                });
+                ps.channels.retain(|c| !c.eq_ignore_ascii_case(&channel));
+                ps.channel_last_active
+                    .retain(|c, _| !c.eq_ignore_ascii_case(&channel));
+                changed = true;
+                if ready {
+                    output.irc_commands.push(S2SCommand::PartChannel {
+                        uid,
+                        channel,
+                        reason: Some("Idle timeout".to_string()),
+                    });
+                }
             }
         }
 
@@ -576,15 +608,18 @@ impl BridgeState {
         for discord_id in quits {
             if let Some(ps) = self.pm.get_by_discord_id(discord_id) {
                 let uid = ps.uid.clone();
-                output.irc_commands.push(S2SCommand::QuitUser {
-                    uid,
-                    reason: "Offline idle timeout".to_string(),
-                });
+                changed = true;
+                if ready {
+                    output.irc_commands.push(S2SCommand::QuitUser {
+                        uid,
+                        reason: "Offline idle timeout".to_string(),
+                    });
+                }
             }
             self.pm.quit(discord_id, "Offline idle timeout");
         }
 
-        if !output.irc_commands.is_empty() {
+        if changed {
             self.state_dirty = true;
         }
 
@@ -603,14 +638,14 @@ impl BridgeState {
             return vec![];
         }
 
-        // Collect (user_id, username, display_name) for users referenced
-        // by this event that have seed entries.  Bot is excluded — it
-        // eagerly joins all channels and should not use persisted state.
+        // Collect (user_id, username, display_name) ONLY for users referenced
+        // by this event that actually have an unconsumed seed entry. Bot is
+        // excluded — it eagerly joins all channels and ignores persisted state.
         let bot_id = self.bot_user_id;
         let candidates: Vec<(u64, String, String)> = match event {
             DiscordEvent::MemberSnapshot { members, .. } => members
                 .iter()
-                .filter(|m| m.user_id != bot_id)
+                .filter(|m| m.user_id != bot_id && self.seed_state.contains_key(&m.user_id))
                 .map(|m| (m.user_id, m.username.clone(), m.display_name.clone()))
                 .collect(),
             DiscordEvent::PresenceUpdated {
@@ -619,24 +654,42 @@ impl BridgeState {
                 display_name,
                 ..
             } => {
-                let uname = username.clone().unwrap_or_default();
-                let dname = display_name.clone().unwrap_or_default();
-                vec![(*user_id, uname, dname)]
+                if *user_id == bot_id {
+                    vec![]
+                } else {
+                    let uname = username.clone().unwrap_or_default();
+                    let dname = display_name.clone().unwrap_or_default();
+                    vec![(*user_id, uname, dname)]
+                }
             }
             DiscordEvent::MessageReceived {
                 author_id,
                 author_name,
                 author_display_name,
                 ..
-            } => vec![(*author_id, author_name.clone(), author_display_name.clone())],
+            } => {
+                if *author_id == bot_id {
+                    vec![]
+                } else {
+                    vec![(*author_id, author_name.clone(), author_display_name.clone())]
+                }
+            }
             _ => return vec![],
         };
 
         let mut cmds = Vec::new();
         for (user_id, username, display_name) in candidates {
+            let Some(seed) = self.seed_state.remove(&user_id) else {
+                continue;
+            };
             // If not yet in PM (offline user skipped by apply_discord_event),
             // introduce them now so seed channels can be applied.
             if self.pm.get_by_discord_id(user_id).is_none() {
+                if username.is_empty() {
+                    // Cannot introduce without a username yet; keep seed for later.
+                    self.seed_state.insert(user_id, seed);
+                    continue;
+                }
                 cmds.extend(introduce_pseudoclient(
                     &mut self.pm,
                     &self.irc_state,
@@ -648,9 +701,7 @@ impl BridgeState {
                     now_ts,
                 ));
             }
-            if let Some(seed) = self.seed_state.remove(&user_id) {
-                cmds.extend(self.apply_seed(user_id, seed, now_ts));
-            }
+            cmds.extend(self.apply_seed(user_id, seed, now_ts));
         }
         if !cmds.is_empty() {
             self.state_dirty = true;
@@ -658,7 +709,8 @@ impl BridgeState {
         cmds
     }
 
-    /// Apply a single seed entry: restore channels and timestamps.
+    /// Apply a single seed entry: restore channels and merge timestamps
+    /// without clobbering fresher live activity or erasing `went_offline_at`.
     fn apply_seed(
         &mut self,
         user_id: u64,
@@ -669,16 +721,32 @@ impl BridgeState {
             return vec![];
         };
 
-        state.last_active = seed.last_active;
-        state.channel_last_active = seed.channel_last_active;
+        // Only restore `last_active` when the pseudoclient has no fresher
+        // channel activity (e.g., on-demand MessageReceived at `now_ts`).
+        if state.channel_last_active.is_empty() {
+            state.last_active = seed.last_active;
+        } else {
+            state.last_active = state.last_active.max(seed.last_active);
+        }
+        for (ch, ts) in seed.channel_last_active {
+            state
+                .channel_last_active
+                .entry(ch)
+                .and_modify(|cur| *cur = (*cur).max(ts))
+                .or_insert(ts);
+        }
         if state.presence == DiscordPresence::Offline {
-            state.went_offline_at = seed.went_offline_at;
+            state.went_offline_at = seed.went_offline_at.or(state.went_offline_at);
         }
 
         let uid = state.uid.clone();
         let mut cmds = Vec::new();
         for channel in seed.channels {
-            if state.channels.contains(&channel) {
+            if state
+                .channels
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&channel))
+            {
                 continue;
             }
             state.channels.push(channel.clone());
@@ -692,24 +760,37 @@ impl BridgeState {
         cmds
     }
 
-    /// Update config and return a `ReloadBridges` command if bridges changed.
-    pub(crate) fn reload_config(&mut self, new_config: Config) -> Option<DiscordCommand> {
+    /// Apply a validated config reload.
+    ///
+    /// Preserves non-reloadable settings (`discord`, `irc`,
+    /// `pseudoclients.ident`, `pseudoclients.state_file`) and logs a warning
+    /// if they changed. Parts pseudoclients from removed IRC channels and
+    /// returns any resulting IRC and Discord commands.
+    pub(crate) fn reload_config(&mut self, new_config: Config) -> HandlerOutput {
+        let non_reloadable = self.config.non_reloadable_changes(&new_config);
+        if !non_reloadable.is_empty() {
+            tracing::warn!(
+                fields = ?non_reloadable,
+                "Ignoring non-reloadable config changes; restart required"
+            );
+        }
+
         let diff = crate::config::diff_bridges(&self.config.bridges, &new_config.bridges);
-        let cmd = if diff.is_empty() {
-            None
-        } else {
-            // A new or changed bridge entry needs a member snapshot, so that the
-            // pseudoclients join its IRC channel.  A changed webhook alone needs
-            // no IRC action.
+        let mut output = HandlerOutput::default();
+
+        if !diff.is_empty() {
+            tracing::info!(
+                added = diff.added.len(),
+                removed = diff.removed.len(),
+                webhook_changed = diff.webhook_changed.len(),
+                "Applying bridge configuration changes"
+            );
+
             let added_ids: Vec<u64> = diff
                 .added
                 .iter()
                 .filter_map(|e| e.discord_channel_id.parse().ok())
                 .collect();
-            // Removals and webhook changes compare the whole old and new
-            // configs, not diff entries.  An ID can be in both an added and a
-            // removed entry (a renamed IRC channel, a webhook that another
-            // bridge still uses), and the Discord task applies removals last.
             let (old_ids, new_ids) = (
                 bridged_channel_ids(&self.config.bridges),
                 bridged_channel_ids(&new_config.bridges),
@@ -723,16 +804,71 @@ impl BridgeState {
                 new_webhooks.difference(&old_webhooks).copied().collect();
             let removed_webhook_ids: Vec<u64> =
                 old_webhooks.difference(&new_webhooks).copied().collect();
+
+            // Determine IRC channels that are no longer bridged (case-insensitive).
+            let new_irc_lower: std::collections::HashSet<String> = new_config
+                .bridges
+                .iter()
+                .map(|b| b.irc_channel.to_lowercase())
+                .collect();
+            let removed_irc_channels: Vec<String> = diff
+                .removed
+                .iter()
+                .filter(|b| !new_irc_lower.contains(&b.irc_channel.to_lowercase()))
+                .map(|b| b.irc_channel.clone())
+                .collect();
+
+            if !removed_irc_channels.is_empty() {
+                // Clean guild_irc_channels map.
+                for chans in self.discord_state.guild_irc_channels.values_mut() {
+                    chans.retain(|ch| new_irc_lower.contains(&ch.to_lowercase()));
+                }
+
+                // Part every pseudoclient from removed IRC channels.
+                let ready = self.link_phase == LinkPhase::Ready;
+                let members_to_part: Vec<(u64, String, bool)> = self
+                    .pm
+                    .iter_states()
+                    .map(|s| (s.discord_user_id, s.uid.clone(), s.needs_reintroduce))
+                    .collect();
+                for removed_ch in &removed_irc_channels {
+                    for (did, uid, needs_reintroduce) in &members_to_part {
+                        if let Some(ch) = self.pm.remove_channel(*did, removed_ch) {
+                            self.state_dirty = true;
+                            if ready && !*needs_reintroduce {
+                                output.irc_commands.push(S2SCommand::PartChannel {
+                                    uid: uid.clone(),
+                                    channel: ch,
+                                    reason: Some("Bridge channel removed".to_string()),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
             self.bridge_map = BridgeMap::from_config(&new_config.bridges);
-            Some(DiscordCommand::ReloadBridges {
+            output.discord_commands.push(DiscordCommand::ReloadBridges {
                 added_channel_ids: added_ids,
                 removed_channel_ids: removed_ids,
                 added_webhook_ids,
                 removed_webhook_ids,
-            })
-        };
-        self.config = new_config;
-        cmd
+            });
+        }
+
+        // Apply only reloadable config fields; preserve startup-only fields so
+        // `self.config` continues to reflect live task settings.
+        self.config.bridges = new_config.bridges;
+        self.config.formatting = new_config.formatting;
+        self.config.pseudoclients.reintroduce_on_kill =
+            new_config.pseudoclients.reintroduce_on_kill;
+        self.config.pseudoclients.dm_bridging = new_config.pseudoclients.dm_bridging;
+        self.config.pseudoclients.channel_idle_timeout_secs =
+            new_config.pseudoclients.channel_idle_timeout_secs;
+        self.config.pseudoclients.offline_timeout_secs =
+            new_config.pseudoclients.offline_timeout_secs;
+
+        output
     }
 }
 
@@ -1533,9 +1669,9 @@ mod tests {
             irc_channel: "#new".into(),
             webhook_url: None,
         });
-        let cmd = state.reload_config(new_config);
+        let out = state.reload_config(new_config);
         assert!(
-            cmd.is_some(),
+            !out.discord_commands.is_empty(),
             "reload_config with changed bridges should return a DiscordCommand"
         );
     }
@@ -1544,10 +1680,10 @@ mod tests {
     fn reload_config_with_no_changes_returns_none() {
         let mut state = BridgeState::new(&test_config(), HashMap::new());
         let same_config = test_config();
-        let cmd = state.reload_config(same_config);
+        let out = state.reload_config(same_config);
         assert!(
-            cmd.is_none(),
-            "reload_config with identical bridges should return None"
+            out.discord_commands.is_empty() && out.irc_commands.is_empty(),
+            "reload_config with identical bridges should return empty output"
         );
     }
 
@@ -1604,12 +1740,13 @@ mod tests {
         let mut channel_ids = bridged_channel_ids(old);
         let mut self_filter = self_filter_for(old);
         let mut added = Vec::new();
+        let out = state.reload_config(new_config);
         if let Some(DiscordCommand::ReloadBridges {
             added_channel_ids,
             removed_channel_ids,
             added_webhook_ids,
             removed_webhook_ids,
-        }) = state.reload_config(new_config)
+        }) = out.discord_commands.into_iter().next()
         {
             crate::discord::send::apply_reload(
                 &mut channel_ids,
@@ -2498,13 +2635,18 @@ mod tests {
             .get_by_discord_id(42)
             .expect("should be introduced on demand");
         assert!(
+            state.seed_state.is_empty(),
+            "MessageReceived must consume the user's seed entry"
+        );
+        assert!(
             ps.channels.contains(&"#test".to_string()),
             "seed channels should be restored; got: {:?}",
             ps.channels
         );
         assert_eq!(
-            ps.last_active, 500_000,
-            "seed last_active should be restored"
+            ps.last_active,
+            ts + 10,
+            "fresh message activity must not be overwritten with older seed last_active"
         );
         assert!(
             out.irc_commands.iter().any(|c| matches!(
@@ -2879,6 +3021,515 @@ mod tests {
             send,
             Some(msg_ts),
             "DM timestamp must be forwarded to S2SCommand::SendMessage"
+        );
+    }
+
+    #[test]
+    fn apply_seeds_does_not_introduce_unseeded_offline_members() {
+        let config = test_config();
+        let mut seeds = HashMap::new();
+        seeds.insert(
+            999,
+            crate::persist::PersistedPseudoclient {
+                channels: vec!["#general".into()],
+                last_active: 1000,
+                channel_last_active: HashMap::from([("#general".into(), 1000)]),
+                went_offline_at: Some(1000),
+            },
+        );
+        let mut state = BridgeState::new(&config, seeds);
+        // Link is NOT ready yet; offline unseeded user 10 must NOT be introduced,
+        // and no IRC commands may be emitted while NotReady.
+        let out = state.handle_discord_event(
+            &snapshot(vec![
+                member(10, "lurker", "Lurker", DiscordPresence::Offline),
+                member(999, "seeded", "Seeded", DiscordPresence::Offline),
+            ]),
+            2000,
+        );
+        assert!(
+            state.pm.get_by_discord_id(10).is_none(),
+            "unseeded offline user must not be introduced when another user has a seed"
+        );
+        assert!(
+            state.pm.get_by_discord_id(999).is_some(),
+            "seeded offline user should be introduced"
+        );
+        assert!(
+            out.irc_commands.is_empty(),
+            "apply_seeds must not emit IRC commands while LinkPhase::NotReady"
+        );
+    }
+
+    #[test]
+    fn kicked_single_channel_pseudoclient_remains_in_pm() {
+        let config = test_config();
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        state.handle_irc_event(&S2SEvent::BurstComplete, 100);
+        state.handle_discord_event(
+            &snapshot(vec![member(42, "alice", "Alice", DiscordPresence::Online)]),
+            100,
+        );
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            101,
+        );
+        let uid = state.pm.get_by_discord_id(42).unwrap().uid.clone();
+
+        state.handle_irc_event(
+            &S2SEvent::UserKicked {
+                uid: uid.clone(),
+                channel: "#test".into(),
+                by_uid: "001OPER".into(),
+                reason: "test".into(),
+            },
+            102,
+        );
+        let ps = state
+            .pm
+            .get_by_discord_id(42)
+            .expect("kicked user is still connected on IRC and must remain in PM");
+        assert!(
+            ps.channels.is_empty(),
+            "channels should be empty after KICK"
+        );
+        assert!(state.pm.is_our_uid(&uid));
+    }
+
+    #[test]
+    fn reintroduce_killed_preserves_channel_last_active() {
+        let mut config = test_config();
+        config.pseudoclients.reintroduce_on_kill = true;
+        config.pseudoclients.channel_idle_timeout_secs = 3600;
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 1_700_000_000);
+        state.handle_irc_event(&S2SEvent::BurstComplete, 1_700_000_000);
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            1_700_000_000,
+        );
+        let uid = state.pm.get_by_discord_id(42).unwrap().uid.clone();
+        state.handle_irc_event(
+            &S2SEvent::UserKilled {
+                uid,
+                reason: "test".into(),
+            },
+            1_700_000_010,
+        );
+
+        let idle_out = state.check_idle_timeouts(1_700_000_070);
+        assert!(
+            idle_out.irc_commands.is_empty(),
+            "reintroduced user must not be immediately idle-PARTed: {:?}",
+            idle_out.irc_commands
+        );
+    }
+
+    #[test]
+    fn squit_removes_remote_server_users_from_irc_state_and_known_nicks() {
+        let config = test_config();
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        state.handle_irc_event(
+            &S2SEvent::ServerIntroduced {
+                sid: "003".into(),
+                name: "leaf.example.net".into(),
+            },
+            100,
+        );
+        state.handle_irc_event(
+            &S2SEvent::UserIntroduced {
+                uid: "003AAAAAA".into(),
+                nick: "bob".into(),
+                ident: "bob".into(),
+                host: "bob.host".into(),
+                server_sid: "003".into(),
+                realname: "Bob".into(),
+            },
+            100,
+        );
+        assert_eq!(state.irc_state.nick_of("003AAAAAA"), Some("bob"));
+
+        state.handle_irc_event(
+            &S2SEvent::ServerQuit {
+                sid: "leaf.example.net".into(),
+                reason: "split".into(),
+            },
+            105,
+        );
+        assert_eq!(
+            state.irc_state.nick_of("003AAAAAA"),
+            None,
+            "SQUIT must remove users from split server"
+        );
+    }
+
+    #[test]
+    fn multiline_discord_dm_relays_all_lines() {
+        let mut config = test_config();
+        config.pseudoclients.dm_bridging = true;
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_discord_event(
+            &snapshot(vec![member(42, "alice", "Alice", DiscordPresence::Online)]),
+            100,
+        );
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        state.handle_irc_event(
+            &S2SEvent::UserIntroduced {
+                uid: "001BOB000".into(),
+                nick: "bob".into(),
+                ident: "bob".into(),
+                host: "h".into(),
+                server_sid: "001".into(),
+                realname: "Bob".into(),
+            },
+            100,
+        );
+        state.handle_irc_event(&S2SEvent::BurstComplete, 100);
+
+        let out = state.handle_discord_event(
+            &DiscordEvent::DmReceived {
+                author_id: 42,
+                author_name: "alice".into(),
+                content: "bob: line one\nline two".into(),
+                referenced_content: None,
+                timestamp: None,
+            },
+            105,
+        );
+        let texts: Vec<&str> = out
+            .irc_commands
+            .iter()
+            .filter_map(|c| match c {
+                S2SCommand::SendMessage { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, vec!["line one", "line two"]);
+    }
+
+    #[test]
+    fn offline_bot_in_member_snapshot_is_still_introduced_and_joins_channels() {
+        let config = test_config();
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        let out = state.handle_discord_event(
+            &snapshot_with(
+                SnapshotOpts {
+                    bot_user_id: 999,
+                    ..SnapshotOpts::default()
+                },
+                vec![member(999, "disirc", "DisIRC", DiscordPresence::Offline)],
+            ),
+            100,
+        );
+        assert!(
+            state.pm.get_by_discord_id(999).is_some(),
+            "bridge bot must be introduced even if absent from presences"
+        );
+        assert!(
+            out.irc_commands.iter().any(
+                |c| matches!(c, S2SCommand::JoinChannel { channel, .. } if channel == "#test")
+            ),
+            "bridge bot must eagerly join bridged channels"
+        );
+    }
+
+    #[test]
+    fn check_idle_timeouts_does_not_emit_irc_commands_while_not_ready() {
+        let mut config = test_config();
+        config.pseudoclients.channel_idle_timeout_secs = 60;
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            100,
+        );
+        state.handle_irc_event(
+            &S2SEvent::LinkDown {
+                reason: "drop".into(),
+            },
+            110,
+        );
+
+        let out = state.check_idle_timeouts(200);
+        assert!(
+            out.irc_commands.is_empty(),
+            "idle timeouts must not emit IRC commands while NotReady"
+        );
+        assert!(
+            state.pm.get_by_discord_id(42).unwrap().channels.is_empty(),
+            "idle timeouts must still update PM state while NotReady"
+        );
+    }
+
+    #[test]
+    fn reload_config_parts_pseudoclients_from_removed_channel() {
+        let mut config = test_config();
+        config.bridges.push(BridgeEntry {
+            discord_channel_id: "222".into(),
+            irc_channel: "#second".into(),
+            webhook_url: None,
+        });
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 222,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            100,
+        );
+        assert!(
+            state
+                .pm
+                .get_by_discord_id(42)
+                .unwrap()
+                .channels
+                .contains(&"#second".to_string())
+        );
+
+        let mut reloaded = config.clone();
+        reloaded.bridges.retain(|b| b.irc_channel != "#second");
+        // Also change a non-reloadable field and verify it is NOT overwritten.
+        reloaded.irc.sid = "9ZZ".into();
+        let out = state.reload_config(reloaded);
+
+        assert!(
+            out.irc_commands.iter().any(
+                |c| matches!(c, S2SCommand::PartChannel { channel, .. } if channel == "#second")
+            ),
+            "removing a bridge must PART pseudoclients from the removed channel: {:?}",
+            out.irc_commands
+        );
+        assert!(
+            !state
+                .pm
+                .get_by_discord_id(42)
+                .unwrap()
+                .channels
+                .contains(&"#second".to_string())
+        );
+        assert_eq!(
+            state.config.irc.sid, config.irc.sid,
+            "non-reloadable fields must not be overwritten on reload"
+        );
+    }
+
+    #[test]
+    fn message_received_updates_display_name_only_when_non_empty() {
+        let mut state = BridgeState::new(&test_config(), HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 100);
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "AliceDisplay".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            100,
+        );
+        assert_eq!(
+            state
+                .discord_state
+                .display_names
+                .get(&42)
+                .map(String::as_str),
+            Some("AliceDisplay")
+        );
+
+        // Empty display_name must not overwrite the cached display name.
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: String::new(),
+                content: "hi again".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            101,
+        );
+        assert_eq!(
+            state
+                .discord_state
+                .display_names
+                .get(&42)
+                .map(String::as_str),
+            Some("AliceDisplay")
+        );
+    }
+
+    #[test]
+    fn idle_timeout_part_drops_only_parted_channel_from_channel_last_active() {
+        let mut config = test_config();
+        config.pseudoclients.channel_idle_timeout_secs = 100;
+        config.bridges.push(BridgeEntry {
+            discord_channel_id: "222".into(),
+            irc_channel: "#second".into(),
+            webhook_url: None,
+        });
+        let mut state = BridgeState::new(&config, HashMap::new());
+        state.handle_irc_event(&S2SEvent::LinkUp, 1000);
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "in test".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            1000,
+        );
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 222,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "in second".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            1050,
+        );
+
+        // At t=1110, #test (1000) is idle (>= 100s) while #second (1050) is active (60s).
+        let _ = state.check_idle_timeouts(1110);
+        let ps = state.pm.get_by_discord_id(42).unwrap();
+        assert!(
+            !ps.channel_last_active.contains_key("#test"),
+            "idle-parted channel must be removed from channel_last_active"
+        );
+        assert_eq!(
+            ps.channel_last_active.get("#second"),
+            Some(&1050),
+            "active channel must remain in channel_last_active"
+        );
+    }
+
+    #[test]
+    fn apply_seeds_on_message_received_ignores_bot_user() {
+        use crate::persist::PersistedPseudoclient;
+        let mut seed = HashMap::new();
+        seed.insert(
+            999,
+            PersistedPseudoclient {
+                channels: vec!["#test".to_string()],
+                last_active: 100,
+                channel_last_active: HashMap::new(),
+                went_offline_at: None,
+            },
+        );
+        let mut state = BridgeState::new(&test_config(), seed);
+        state.handle_discord_event(
+            &DiscordEvent::MemberSnapshot {
+                guild_id: 1,
+                members: vec![],
+                channel_ids: vec![111],
+                channel_names: HashMap::new(),
+                role_names: HashMap::new(),
+                bot_user_id: 999,
+            },
+            100,
+        );
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 111,
+                author_id: 999,
+                author_name: "bot".into(),
+                author_display_name: "Bot".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            200,
+        );
+        assert!(
+            state.seed_state.contains_key(&999),
+            "bot user must be skipped by apply_seeds on MessageReceived"
+        );
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn reload_config_warns_only_when_non_reloadable_changes_and_gates_part_on_ready() {
+        let mut config = test_config();
+        config.bridges.push(BridgeEntry {
+            discord_channel_id: "222".into(),
+            irc_channel: "#second".into(),
+            webhook_url: None,
+        });
+        let mut state = BridgeState::new(&config, HashMap::new());
+        // Link is NotReady; introduce user into #second via MessageReceived.
+        state.handle_discord_event(
+            &DiscordEvent::MessageReceived {
+                channel_id: 222,
+                author_id: 42,
+                author_name: "alice".into(),
+                author_display_name: "Alice".into(),
+                content: "hi".into(),
+                attachments: vec![],
+                timestamp: None,
+            },
+            100,
+        );
+
+        // Reload with only bridge change (no non-reloadable change) while NotReady.
+        let mut reloaded = config.clone();
+        reloaded.bridges.retain(|b| b.irc_channel != "#second");
+        let out = state.reload_config(reloaded.clone());
+        assert!(
+            out.irc_commands.is_empty(),
+            "must not emit PartChannel while link is NotReady"
+        );
+        assert!(
+            !logs_contain("Ignoring non-reloadable config changes"),
+            "bridge-only reload must not log non-reloadable warning"
+        );
+
+        // Now change a non-reloadable field and verify warning is logged.
+        reloaded.irc.sid = "9ZZ".into();
+        let _ = state.reload_config(reloaded);
+        assert!(
+            logs_contain("Ignoring non-reloadable config changes"),
+            "changing non-reloadable field must log a warning"
         );
     }
 }

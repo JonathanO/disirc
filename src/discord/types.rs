@@ -110,7 +110,7 @@ pub enum DiscordEvent {
 }
 
 /// Commands sent to the Discord connection module by the bridging layer.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum DiscordCommand {
     /// Send a message to a Discord channel on behalf of an IRC user.
     SendMessage {
@@ -154,28 +154,101 @@ pub enum DiscordCommand {
     },
 }
 
-/// Extract the numeric webhook ID from a Discord webhook URL.
+impl std::fmt::Debug for DiscordCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SendMessage {
+                channel_id,
+                webhook_url,
+                sender_nick,
+                text,
+            } => {
+                let redacted = webhook_url.as_deref().map(|url| {
+                    webhook_id_from_url(url).map_or_else(
+                        || "<redacted>".to_string(),
+                        |id| format!("<redacted webhook id={id}>"),
+                    )
+                });
+                f.debug_struct("SendMessage")
+                    .field("channel_id", channel_id)
+                    .field("webhook_url", &redacted)
+                    .field("sender_nick", sender_nick)
+                    .field("text", text)
+                    .finish()
+            }
+            Self::SendDm {
+                recipient_user_id,
+                text,
+            } => f
+                .debug_struct("SendDm")
+                .field("recipient_user_id", recipient_user_id)
+                .field("text", text)
+                .finish(),
+            Self::SendBotDm {
+                recipient_user_id,
+                text,
+            } => f
+                .debug_struct("SendBotDm")
+                .field("recipient_user_id", recipient_user_id)
+                .field("text", text)
+                .finish(),
+            Self::ReloadBridges {
+                added_channel_ids,
+                removed_channel_ids,
+                added_webhook_ids,
+                removed_webhook_ids,
+            } => f
+                .debug_struct("ReloadBridges")
+                .field("added_channel_ids", added_channel_ids)
+                .field("removed_channel_ids", removed_channel_ids)
+                .field("added_webhook_ids", added_webhook_ids)
+                .field("removed_webhook_ids", removed_webhook_ids)
+                .finish(),
+        }
+    }
+}
+
+/// Parse a Discord webhook URL into its numeric ID and bearer token.
 ///
-/// Supports `discord.com`, `canary.discord.com`, `ptb.discord.com`, and the
-/// legacy `discordapp.com` domain.  The URL must have the form
-/// `https://<host>/api/webhooks/<id>/<token>` where `<id>` is a u64 and
-/// `<token>` is non-empty.  Returns `None` otherwise.
-///
-/// The extracted ID is equal to the `author.id` field on `MESSAGE_CREATE`
-/// events originating from that webhook, making it safe to store in the
-/// self-message filter set.
+/// Supports `discord.com`, `canary.discord.com`, `ptb.discord.com`,
+/// `discordapp.com`, `canary.discordapp.com`, and `ptb.discordapp.com`.
+/// The URL must have the exact form `https://<host>/api/webhooks/<id>/<token>`
+/// where `<id>` is a canonical non-zero decimal `u64` and `<token>` is a
+/// non-empty URL-safe token (`[A-Za-z0-9._-]`) with no extra path segments,
+/// query string, or whitespace.
 #[must_use]
-pub(crate) fn webhook_id_from_url(url: &str) -> Option<u64> {
-    let path = url
-        .strip_prefix("https://discord.com/api/webhooks/")
-        .or_else(|| url.strip_prefix("https://canary.discord.com/api/webhooks/"))
-        .or_else(|| url.strip_prefix("https://ptb.discord.com/api/webhooks/"))
-        .or_else(|| url.strip_prefix("https://discordapp.com/api/webhooks/"))?;
+pub(crate) fn parse_webhook_url(url: &str) -> Option<(u64, &str)> {
+    const PREFIXES: &[&str] = &[
+        "https://discord.com/api/webhooks/",
+        "https://canary.discord.com/api/webhooks/",
+        "https://ptb.discord.com/api/webhooks/",
+        "https://discordapp.com/api/webhooks/",
+        "https://canary.discordapp.com/api/webhooks/",
+        "https://ptb.discordapp.com/api/webhooks/",
+    ];
+    let path = PREFIXES.iter().find_map(|p| url.strip_prefix(p))?;
     let (id_str, token) = path.split_once('/')?;
-    if token.is_empty() {
+    if id_str.is_empty() || id_str.starts_with('0') || !id_str.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    id_str.parse().ok()
+    if token.is_empty()
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    let id = id_str.parse::<u64>().ok()?;
+    Some((id, token))
+}
+
+/// Extract the numeric webhook ID from a Discord webhook URL.
+///
+/// The extracted ID equals `author.id` on `MESSAGE_CREATE` events originating
+/// from that webhook, making it safe to store in the self-message filter set.
+#[must_use]
+pub(crate) fn webhook_id_from_url(url: &str) -> Option<u64> {
+    parse_webhook_url(url).map(|(id, _)| id)
 }
 
 #[cfg(test)]
@@ -269,8 +342,46 @@ mod tests {
 
     #[hegel::test]
     fn webhook_id_roundtrips(tc: TestCase) {
-        let id = tc.draw(gs::integers::<u64>());
+        let id = tc.draw(gs::integers::<u64>().min_value(1));
         let url = format!("https://discord.com/api/webhooks/{id}/sometoken");
         assert_eq!(webhook_id_from_url(&url), Some(id));
+    }
+
+    #[test]
+    fn webhook_url_rejects_zero_plus_extra_segments_and_whitespace() {
+        for bad in [
+            "https://discord.com/api/webhooks/0/token",
+            "https://discord.com/api/webhooks/+123/token",
+            "https://discord.com/api/webhooks/0123/token",
+            "https://discord.com/api/webhooks/123/token/extra",
+            "https://discord.com/api/webhooks/123/token?wait=true",
+            "https://discord.com/api/webhooks/123/ ",
+            "https://discord.com/api/webhooks/123/tok\r\n",
+        ] {
+            assert_eq!(
+                webhook_id_from_url(bad),
+                None,
+                "malformed webhook URL must be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn discord_command_debug_redacts_webhook_url() {
+        let cmd = DiscordCommand::SendMessage {
+            channel_id: 1,
+            webhook_url: Some("https://discord.com/api/webhooks/123/TOP_SECRET_TOK".into()),
+            sender_nick: "alice".into(),
+            text: "hi".into(),
+        };
+        let dbg = format!("{cmd:?}");
+        assert!(
+            !dbg.contains("TOP_SECRET_TOK"),
+            "Debug must redact webhook token: {dbg}"
+        );
+        assert!(
+            dbg.contains("<redacted webhook id=123>") && dbg.contains("SendMessage"),
+            "Debug must format command with redacted placeholder: {dbg}"
+        );
     }
 }

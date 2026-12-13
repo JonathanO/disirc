@@ -1,3 +1,6 @@
+use std::process::ExitCode;
+use std::time::Duration;
+
 use tokio::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
@@ -10,7 +13,7 @@ use disirc::signal::spawn_signal_handler;
 // mutants::skip — entry point requiring full runtime environment
 #[mutants::skip]
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     // --- Logging ---
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -24,7 +27,7 @@ async fn main() {
         Ok(c) => c,
         Err(e) => {
             tracing::error!("Failed to load config: {e}");
-            std::process::exit(1);
+            return ExitCode::FAILURE;
         }
     };
 
@@ -45,7 +48,7 @@ async fn main() {
     let control_rx = spawn_signal_handler();
 
     // --- Spawn IRC connection task ---
-    let irc_handle = {
+    let mut irc_handle = {
         let irc_config = cfg.irc.clone();
         tokio::spawn(async move {
             run_connection(&irc_config, irc_cmd_rx, irc_event_tx).await;
@@ -53,15 +56,15 @@ async fn main() {
     };
 
     // --- Spawn Discord connection task ---
-    let discord_handle = {
+    let mut discord_handle = {
         let discord_config = cfg.discord.clone();
         let bridges = cfg.bridges.clone();
         tokio::spawn(async move {
-            run_discord(&discord_config, &bridges, discord_event_tx, discord_cmd_rx).await;
+            run_discord(&discord_config, &bridges, discord_event_tx, discord_cmd_rx).await
         })
     };
 
-    // --- Bridge loop (runs until both channels close or a signal fires) ---
+    // --- Bridge loop (exits on Shutdown signal or when either connection exits) ---
     run_bridge(
         &cfg,
         &config_path,
@@ -73,10 +76,36 @@ async fn main() {
     )
     .await;
 
-    // Abort connection tasks — they run reconnect-forever loops and won't
-    // stop on their own.  The bridge loop has already saved state.
-    irc_handle.abort();
-    discord_handle.abort();
+    // Wait briefly for connection tasks to drain and shut down cleanly after
+    // `run_bridge` drops `irc_cmd_tx` and `discord_cmd_tx`.
+    let grace = Duration::from_secs(5);
+    let mut exit_code = ExitCode::SUCCESS;
+
+    match tokio::time::timeout(grace, &mut discord_handle).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(_))) => {
+            exit_code = ExitCode::FAILURE;
+        }
+        Ok(Err(join_err)) => {
+            tracing::error!(error = %join_err, "Discord task panicked");
+            exit_code = ExitCode::FAILURE;
+        }
+        Err(_) => {
+            discord_handle.abort();
+        }
+    }
+
+    match tokio::time::timeout(grace, &mut irc_handle).await {
+        Ok(Ok(())) => {}
+        Ok(Err(join_err)) => {
+            tracing::error!(error = %join_err, "IRC task panicked");
+            exit_code = ExitCode::FAILURE;
+        }
+        Err(_) => {
+            irc_handle.abort();
+        }
+    }
 
     tracing::info!("disirc shutting down");
+    exit_code
 }

@@ -1,44 +1,65 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use serenity::builder::{CreateAllowedMentions, CreateMessage, ExecuteWebhook};
+use serenity::builder::{Builder as _, CreateAllowedMentions, CreateMessage, ExecuteWebhook};
 use serenity::cache::Cache;
 use serenity::http::Http;
-use serenity::model::id::{ChannelId, UserId};
-use serenity::model::webhook::Webhook;
+use serenity::model::id::{ChannelId, UserId, WebhookId};
 use tokio::sync::{RwLock, mpsc};
 use tracing::{debug, warn};
 
 use crate::discord::handler::{map_online_status, resolve_display_name};
-use crate::discord::types::{DiscordCommand, DiscordEvent, DiscordPresence, MemberInfo};
+use crate::discord::types::{
+    DiscordCommand, DiscordEvent, DiscordPresence, MemberInfo, parse_webhook_url,
+};
 
-/// Enforce the Discord webhook username constraint of 2–32 Unicode scalar values.
-///
-/// - Characters beyond position 32 are dropped.
-/// - If the result is shorter than 2 characters it is padded with `_`.
+/// Break Discord-forbidden substrings in webhook usernames (`clyde`, `discord`,
+/// and triple backticks `` ``` ``) by inserting `U+200B` inside them.
+fn break_forbidden_webhook_substrings(input: &str) -> String {
+    let mut s = input.replace("```", "`\u{200B}``");
+    for forbidden in ["clyde", "discord"] {
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s.as_str();
+        while let Some(first) = rest.chars().next() {
+            let lower_matches = rest
+                .get(..forbidden.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(forbidden));
+            out.push(first);
+            if lower_matches {
+                out.push('\u{200B}');
+            }
+            rest = &rest[first.len_utf8()..];
+        }
+        s = out;
+    }
+    s
+}
+
+/// Enforce Discord webhook username constraints (2–32 Unicode scalar values,
+/// at least 2 visible non-ZWSP characters, and no forbidden `clyde`/`discord`/
+/// `` ``` `` substrings).
 pub(crate) fn sanitize_webhook_username(nick: &str) -> String {
-    let mut result: String = nick.chars().take(32).collect();
-    let missing = 2usize.saturating_sub(result.chars().count());
+    let cleaned = break_forbidden_webhook_substrings(nick);
+    let mut result: String = cleaned.chars().take(32).collect();
+    let visible = result.chars().filter(|&c| c != '\u{200B}').count();
+    let missing = 2usize.saturating_sub(visible);
     result.extend(std::iter::repeat_n('_', missing));
-    result
+    result.chars().take(32).collect()
 }
 
 /// Insert U+200B (zero-width space) after `@` in `@everyone` and `@here`
-/// (case-insensitive) to prevent Discord pings on the plain-send fallback path.
-///
-/// The webhook path suppresses pings via `allowed_mentions` instead; this
-/// function is only needed for the `channel.send()` fallback.
+/// (case-insensitive) to prevent Discord pings on plain/DM send paths.
 pub(crate) fn suppress_mentions(text: &str) -> String {
     let mut result = String::with_capacity(text.len() + 4);
-    // Each part ends at an '@' (except possibly the last), so a part that
-    // follows an '@' is the text right after that '@'.  The trigger words
-    // contain no '@', so checking the part is the same as checking the rest
-    // of the text.
     let mut after_at = false;
     for part in text.split_inclusive('@') {
         if after_at {
-            let lower = part.to_ascii_lowercase();
-            if lower.starts_with("everyone") || lower.starts_with("here") {
+            let b = part.as_bytes();
+            let is_everyone = b
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"everyone"));
+            let is_here = b.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"here"));
+            if is_everyone || is_here {
                 result.push('\u{200B}');
             }
         }
@@ -48,14 +69,17 @@ pub(crate) fn suppress_mentions(text: &str) -> String {
     result
 }
 
+/// Build the mandatory `allowed_mentions` policy: allow user pings (`<@id>`)
+/// while blocking `@everyone`, `@here`, and `<@&role_id>` role pings.
+fn safe_allowed_mentions() -> CreateAllowedMentions {
+    CreateAllowedMentions::new().all_users(true)
+}
+
 /// Send a message to a Discord channel on behalf of an IRC user.
 ///
-/// Uses the webhook if a `webhook_url` is provided; falls back to plain
-/// `channel.send()` otherwise.  If webhook *resolution* fails (e.g. the
-/// webhook was deleted or its token rotated), falls back to plain send so
-/// the message still reaches Discord.  Execute failures after a successful
-/// resolve are dropped — we don't know whether the message was actually
-/// posted, so retrying risks duplicates.
+/// Uses direct webhook execution (`POST /webhooks/{id}/{token}`, zero extra
+/// `GET` requests) when `webhook_url` is provided. Falls back to plain channel
+/// send on malformed URL or webhook execute error (per Spec 04).
 pub(crate) async fn send_discord_message(
     http: &Http,
     channel_id: u64,
@@ -65,76 +89,105 @@ pub(crate) async fn send_discord_message(
 ) {
     if let Some(url) = webhook_url {
         let username = sanitize_webhook_username(sender_nick);
-        match Webhook::from_url(http, url).await {
-            Ok(wh) => {
-                let execute = ExecuteWebhook::new()
-                    .username(username)
-                    .content(text)
-                    // parse: [] — no @everyone or @here pings (mandatory safety rule)
-                    .allowed_mentions(CreateAllowedMentions::new());
-                if let Err(e) = wh.execute(http, false, execute).await {
-                    warn!(error = %e, channel_id, "Webhook execute failed; dropping message");
+        if let Some((webhook_id, token)) = parse_webhook_url(url) {
+            let execute = ExecuteWebhook::new()
+                .username(username)
+                .content(text)
+                .allowed_mentions(safe_allowed_mentions());
+            match execute
+                .execute(http, (WebhookId::new(webhook_id), token, false))
+                .await
+            {
+                Ok(_) => return,
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        channel_id,
+                        webhook_id,
+                        "Webhook execute failed; falling back to plain send"
+                    );
                 }
             }
-            Err(e) => {
-                // Log the webhook ID (not the URL — it contains the token).
-                let webhook_id = crate::discord::webhook_id_from_url(url);
-                warn!(
-                    error = %e,
-                    channel_id,
-                    webhook_id = ?webhook_id,
-                    "Webhook resolve failed; falling back to plain send"
-                );
-                let fallback_text = format!(
-                    "**[{}]** {text}",
-                    crate::formatting::ping_fix_nick(sender_nick)
-                );
-                send_plain(http, channel_id, &fallback_text).await;
-            }
+        } else {
+            warn!(
+                channel_id,
+                "Invalid webhook URL; falling back to plain send"
+            );
         }
+
+        // Avoid double-applying ping_fix_nick if relay.rs already inserted ZWSP.
+        let safe_nick = if sender_nick.contains('\u{200B}') {
+            sender_nick.to_string()
+        } else {
+            crate::formatting::ping_fix_nick(sender_nick)
+        };
+        let fallback_text = format!("**[{safe_nick}]** {text}");
+        send_plain(http, channel_id, &fallback_text).await;
     } else {
         // Plain send: the text already contains the "**[nick]** content" prefix
-        // (formatted by relay.rs with ping-fixed nick).  Only suppress @everyone
-        // / @here mentions — do NOT re-wrap with the nick.
+        // (formatted by relay.rs with ping-fixed nick).
         send_plain(http, channel_id, text).await;
     }
 }
 
-/// Plain (non-webhook) channel send.  Suppresses `@everyone` / `@here`
-/// and logs failures.
+/// Plain (non-webhook) channel send. Suppresses `@everyone` / `@here` (defense
+/// in depth), enforces 2000-char limit after suppression, and sets
+/// `allowed_mentions: { parse: ["users"] }` to block role pings.
 async fn send_plain(http: &Http, channel_id: u64, text: &str) {
     let safe_text = suppress_mentions(text);
-    let msg = CreateMessage::new().content(safe_text);
+    let bounded = crate::formatting::truncate_for_discord(&safe_text);
+    let msg = CreateMessage::new()
+        .content(bounded.as_ref())
+        .allowed_mentions(safe_allowed_mentions());
     if let Err(e) = ChannelId::new(channel_id).send_message(http, msg).await {
         warn!(error = %e, channel_id, "Channel send failed; dropping message");
     }
 }
 
-/// Send a DM to a Discord user.
-///
-/// Opens (or reuses) a DM channel with the recipient, then sends the message.
-/// The `text` should already be formatted (e.g. `**[nick]** content`).
-pub(crate) async fn send_dm(http: &Http, recipient_user_id: u64, text: &str) {
-    let dm_channel = match UserId::new(recipient_user_id).create_dm_channel(http).await {
-        Ok(ch) => ch,
-        Err(e) => {
-            warn!(
-                error = %e,
-                recipient_user_id,
-                "Failed to open DM channel; dropping message"
-            );
-            return;
+/// Send a DM to a Discord user, caching open DM channel IDs per recipient.
+pub(crate) async fn send_dm_cached(
+    http: &Http,
+    dm_cache: &mut HashMap<u64, ChannelId>,
+    recipient_user_id: u64,
+    text: &str,
+) {
+    let dm_channel_id = if let Some(&cached) = dm_cache.get(&recipient_user_id) {
+        cached
+    } else {
+        match UserId::new(recipient_user_id).create_dm_channel(http).await {
+            Ok(ch) => {
+                dm_cache.insert(recipient_user_id, ch.id);
+                ch.id
+            }
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    recipient_user_id,
+                    "Failed to open DM channel; dropping message"
+                );
+                return;
+            }
         }
     };
     let safe_text = suppress_mentions(text);
-    let msg = CreateMessage::new().content(safe_text);
-    if let Err(e) = dm_channel.id.send_message(http, msg).await {
+    let bounded = crate::formatting::truncate_for_discord(&safe_text);
+    let msg = CreateMessage::new()
+        .content(bounded.as_ref())
+        .allowed_mentions(safe_allowed_mentions());
+    if let Err(e) = dm_channel_id.send_message(http, msg).await {
         warn!(
             error = %e,
             recipient_user_id,
             "DM send failed; dropping message"
         );
     }
+}
+
+/// Send a DM to a Discord user without a shared cache (test helper).
+#[cfg(test)]
+pub(crate) async fn send_dm(http: &Http, recipient_user_id: u64, text: &str) {
+    let mut cache = HashMap::new();
+    send_dm_cached(http, &mut cache, recipient_user_id, text).await;
 }
 
 /// Apply a `ReloadBridges` command to the live routing tables.
@@ -259,11 +312,38 @@ pub(crate) fn snapshot_from_cache(
         })
         .collect();
 
-    let members = non_offline_member_infos(&raw_members, &presences);
+    let bot_user_id = cache.current_user().id.get();
+    let mut members = non_offline_member_infos(&raw_members, &presences);
+    // Ensure the bridge bot is included even if absent from guild.presences.
+    if !members.iter().any(|m| m.user_id == bot_user_id)
+        && let Some(bot_member) = raw_members.iter().find(|m| m.user_id == bot_user_id)
+    {
+        members.push(MemberInfo {
+            user_id: bot_member.user_id,
+            username: bot_member.username.clone(),
+            display_name: resolve_display_name(
+                bot_member.nick.as_deref(),
+                bot_member.global_name.as_deref(),
+                &bot_member.username,
+            )
+            .to_owned(),
+            presence: DiscordPresence::Online,
+        });
+    }
     let channel_ids = filter_bridged_channels(
         guild.channels.keys().map(|cid| cid.get()),
         all_bridged_channel_ids,
     );
+    let channel_names: HashMap<u64, String> = guild
+        .channels
+        .iter()
+        .map(|(cid, ch)| (cid.get(), ch.name.clone()))
+        .collect();
+    let role_names: HashMap<u64, String> = guild
+        .roles
+        .iter()
+        .map(|(rid, r)| (rid.get(), r.name.clone()))
+        .collect();
 
     debug!(
         guild_id = guild_id.get(),
@@ -275,12 +355,9 @@ pub(crate) fn snapshot_from_cache(
         guild_id: guild_id.get(),
         members,
         channel_ids,
-        // ReloadBridges path: channel/role names are not available from the
-        // cache lookup.  This is acceptable because the initial guild_create
-        // already populated them; this snapshot only adds new members.
-        channel_names: std::collections::HashMap::new(),
-        role_names: std::collections::HashMap::new(),
-        bot_user_id: cache.current_user().id.get(),
+        channel_names,
+        role_names,
+        bot_user_id,
     })
 }
 
@@ -298,6 +375,7 @@ pub(crate) async fn process_discord_commands(
     self_filter: Arc<RwLock<HashSet<u64>>>,
     channel_ids: Arc<RwLock<HashSet<u64>>>,
 ) {
+    let mut dm_cache: HashMap<u64, ChannelId> = HashMap::new();
     while let Some(cmd) = rx.recv().await {
         match cmd {
             DiscordCommand::SendMessage {
@@ -334,13 +412,21 @@ pub(crate) async fn process_discord_commands(
                         &removed_webhook_ids,
                     );
                 }
-                // Emit member snapshots for each newly added channel from cache.
+                // Emit at most one member snapshot per guild for newly added channels.
                 let all_channel_ids: std::collections::HashSet<u64> =
                     { channel_ids.read().await.clone() };
+                let mut seen_guilds: HashSet<u64> = HashSet::new();
                 for channel_id in added_channel_ids {
                     match snapshot_from_cache(&cache, channel_id, &all_channel_ids) {
                         Some(event) => {
-                            let _ = event_tx.send(event).await;
+                            if let DiscordEvent::MemberSnapshot { guild_id, .. } = &event
+                                && !seen_guilds.insert(*guild_id)
+                            {
+                                continue;
+                            }
+                            if event_tx.send(event).await.is_err() {
+                                return;
+                            }
                         }
                         None => {
                             warn!(
@@ -360,7 +446,7 @@ pub(crate) async fn process_discord_commands(
                 recipient_user_id,
                 text,
             } => {
-                send_dm(&http, recipient_user_id, &text).await;
+                send_dm_cached(&http, &mut dm_cache, recipient_user_id, &text).await;
             }
         }
     }
@@ -657,9 +743,11 @@ mod tests {
         // Channel 11 belongs to the guild but is not bridged.
         assert_eq!(channel_ids, vec![10], "only bridged channels are reported");
 
-        // The reload path deliberately leaves these empty.
-        assert!(channel_names.is_empty());
-        assert!(role_names.is_empty());
+        // Channel names are populated from the cached guild so newly created
+        // channels resolve cleanly in Discord→IRC mentions.
+        assert_eq!(channel_names.get(&10).map(String::as_str), Some("general"));
+        assert_eq!(channel_names.get(&11).map(String::as_str), Some("other"));
+        assert!(role_names.is_empty(), "fixture guild has no roles");
     }
 
     /// The guild is cached, but the requested channel is not one of its
@@ -687,6 +775,61 @@ mod tests {
         };
         channel_ids.sort_unstable();
         assert_eq!(channel_ids, vec![10, 11]);
+    }
+
+    /// Set the cache's `current_user.id` using a minimal `READY` payload.
+    fn set_cache_current_user(cache: &Cache, user_id: u64) {
+        let ready_json = format!(
+            r#"{{
+                "v": 10,
+                "user": {{
+                    "id": "{user_id}",
+                    "username": "bridgebot",
+                    "discriminator": "0000",
+                    "global_name": null,
+                    "avatar": null,
+                    "bot": true
+                }},
+                "guilds": [],
+                "session_id": "sess",
+                "resume_gateway_url": "wss://gateway.discord.gg",
+                "application": {{ "id": "1", "flags": 0 }}
+            }}"#
+        );
+        let mut ready: serenity::model::event::ReadyEvent =
+            serde_json::from_str(&ready_json).expect("ready fixture should deserialize");
+        cache.update(&mut ready);
+    }
+
+    #[test]
+    fn snapshot_from_cache_includes_offline_bot_and_does_not_duplicate_online_bot() {
+        let bridged: std::collections::HashSet<u64> = [10].into_iter().collect();
+
+        // Case 1: bot is member 6 (absent from presences) -> must be added once.
+        let cache_offline_bot = populated_cache();
+        set_cache_current_user(&cache_offline_bot, 6);
+        let DiscordEvent::MemberSnapshot {
+            members,
+            bot_user_id,
+            ..
+        } = snapshot_from_cache(&cache_offline_bot, 10, &bridged).unwrap()
+        else {
+            panic!("expected MemberSnapshot");
+        };
+        assert_eq!(bot_user_id, 6);
+        let bot_count = members.iter().filter(|m| m.user_id == 6).count();
+        assert_eq!(bot_count, 1, "offline bot must be included once");
+
+        // Case 2: bot is member 5 (already online) -> must NOT be duplicated.
+        let cache_online_bot = populated_cache();
+        set_cache_current_user(&cache_online_bot, 5);
+        let DiscordEvent::MemberSnapshot { members, .. } =
+            snapshot_from_cache(&cache_online_bot, 10, &bridged).unwrap()
+        else {
+            panic!("expected MemberSnapshot");
+        };
+        let bot_count = members.iter().filter(|m| m.user_id == 5).count();
+        assert_eq!(bot_count, 1, "online bot must not be duplicated");
     }
 
     // --- non_offline_member_infos ---
@@ -885,20 +1028,24 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn webhook_send_posts_correct_payload() {
+        async fn webhook_send_posts_directly_without_get() {
+            use wiremock::matchers::body_string_contains;
+
             let server = MockServer::start().await;
             let http = mock_http(&server);
 
-            // Mock GET (webhook resolve).
-            Mock::given(method("GET"))
+            // Assert ZERO GET requests are made (direct POST execution).
+            let get_mock = Mock::given(method("GET"))
                 .and(path_regex(r"webhooks/\d+/"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(webhook_json()))
-                .mount(&server)
+                .expect(0)
+                .mount_as_scoped(&server)
                 .await;
 
-            // Mock POST (webhook execute) — expect exactly 1.
+            // Mock POST (webhook execute) with allowed_mentions: parse ["users"].
             let post_mock = Mock::given(method("POST"))
                 .and(path_regex(r"webhooks/\d+/"))
+                .and(body_string_contains(r#""parse":["users"]"#))
                 .respond_with(ResponseTemplate::new(200).set_body_json(message_json()))
                 .expect(1)
                 .mount_as_scoped(&server)
@@ -906,17 +1053,20 @@ mod tests {
 
             send_discord_message(&http, 999, Some(&webhook_url()), "TestNick", "hello world").await;
 
-            // Scoped mock asserts exactly 1 POST was received on drop.
+            drop(get_mock);
             drop(post_mock);
         }
 
         #[tokio::test]
         async fn plain_send_posts_formatted_message() {
+            use wiremock::matchers::body_string_contains;
+
             let server = MockServer::start().await;
             let http = mock_http(&server);
 
             let post_mock = Mock::given(method("POST"))
                 .and(path_regex(r"/api/v\d+/channels/999/messages"))
+                .and(body_string_contains(r#""parse":["users"]"#))
                 .respond_with(ResponseTemplate::new(200).set_body_json(message_json()))
                 .expect(1)
                 .mount_as_scoped(&server)
@@ -938,36 +1088,92 @@ mod tests {
                 .mount(&server)
                 .await;
 
-            // send_discord_message uses suppress_mentions on plain path.
-            // This test verifies the function doesn't panic and completes.
-            // The actual mention suppression is tested in suppress_mentions unit tests.
             send_discord_message(&http, 999, None, "@everyone", "@here check this").await;
         }
 
         #[tokio::test]
-        async fn webhook_resolve_failure_falls_back_to_plain_send() {
+        async fn webhook_execute_failure_falls_back_to_plain_send_without_double_zwsp_or_overflow()
+        {
+            use wiremock::matchers::body_string_contains;
+
             let server = MockServer::start().await;
             let http = mock_http(&server);
 
-            // Webhook resolve returns 404 (deleted webhook / rotated token).
-            Mock::given(method("GET"))
+            // Webhook POST returns 404 (deleted webhook / rotated token).
+            Mock::given(method("POST"))
                 .and(path_regex(r"webhooks/\d+/"))
                 .respond_with(ResponseTemplate::new(404))
                 .mount(&server)
                 .await;
 
-            // Plain channel send must receive the fallback POST.
+            // Plain channel send must receive the fallback POST with a single ZWSP
+            // and truncated to <= 2000 chars even for a 2000-char payload.
             let post_mock = Mock::given(method("POST"))
                 .and(path_regex(r"/api/v\d+/channels/999/messages"))
+                .and(body_string_contains("**[a\u{200B}lice]**"))
                 .respond_with(ResponseTemplate::new(200).set_body_json(message_json()))
                 .expect(1)
                 .mount_as_scoped(&server)
                 .await;
 
-            send_discord_message(&http, 999, Some(&webhook_url()), "TestNick", "hello world").await;
+            let long_msg = "x".repeat(2000);
+            send_discord_message(&http, 999, Some(&webhook_url()), "a\u{200B}lice", &long_msg)
+                .await;
 
-            // Asserts exactly 1 plain channel POST on drop.
             drop(post_mock);
+        }
+
+        #[tokio::test]
+        async fn send_dm_cached_reuses_dm_channel_across_messages() {
+            let server = MockServer::start().await;
+            let http = mock_http(&server);
+
+            let open_mock = Mock::given(method("POST"))
+                .and(path_regex(r"/users/@me/channels"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(dm_channel_json()))
+                .expect(1)
+                .mount_as_scoped(&server)
+                .await;
+
+            let send_mock = Mock::given(method("POST"))
+                .and(path_regex(
+                    format!(r"/channels/{DM_CHANNEL_ID}/messages").as_str(),
+                ))
+                .respond_with(ResponseTemplate::new(200).set_body_json(message_json()))
+                .expect(2)
+                .mount_as_scoped(&server)
+                .await;
+
+            let mut dm_cache = HashMap::new();
+            send_dm_cached(&http, &mut dm_cache, 42, "first").await;
+            send_dm_cached(&http, &mut dm_cache, 42, "second").await;
+
+            drop(open_mock);
+            drop(send_mock);
+        }
+
+        #[test]
+        fn sanitize_webhook_username_breaks_forbidden_substrings_and_pads_one_char() {
+            let clyde = sanitize_webhook_username("xClyde99");
+            assert!(
+                !clyde.to_ascii_lowercase().contains("clyde"),
+                "got {clyde:?}"
+            );
+
+            let disc = sanitize_webhook_username("my_Discord_bot");
+            assert!(
+                !disc.to_ascii_lowercase().contains("discord"),
+                "got {disc:?}"
+            );
+
+            let ticks = sanitize_webhook_username("```bot");
+            assert!(!ticks.contains("```"), "got {ticks:?}");
+
+            let one_char = sanitize_webhook_username("x\u{200B}");
+            assert!(
+                one_char.chars().filter(|&c| c != '\u{200B}').count() >= 2,
+                "1-char ping-fixed nick must be padded to >= 2 visible chars: {one_char:?}"
+            );
         }
 
         // --- send_dm integration tests ---
@@ -1362,6 +1568,61 @@ mod tests {
             handle.await.unwrap();
 
             drop(post_mock);
+        }
+
+        /// Adding two channels in the same guild must emit only one
+        /// `MemberSnapshot` for that guild.
+        #[tokio::test]
+        async fn reload_bridges_deduplicates_snapshots_per_guild() {
+            let server = MockServer::start().await;
+            let http = Arc::new(mock_http(&server));
+            let cache = Arc::new(populated_cache());
+            let (cmd_tx, cmd_rx) = mpsc::channel(8);
+            let (ev_tx, mut ev_rx) = mpsc::channel(8);
+            let self_filter: Arc<RwLock<HashSet<u64>>> = Arc::new(RwLock::new(HashSet::new()));
+            let channel_ids: Arc<RwLock<HashSet<u64>>> = Arc::new(RwLock::new(HashSet::new()));
+
+            let handle = tokio::spawn(process_discord_commands(
+                http,
+                cache,
+                cmd_rx,
+                ev_tx,
+                Arc::clone(&self_filter),
+                Arc::clone(&channel_ids),
+            ));
+
+            cmd_tx
+                .send(DiscordCommand::ReloadBridges {
+                    added_channel_ids: vec![10],
+                    removed_channel_ids: vec![],
+                    added_webhook_ids: vec![],
+                    removed_webhook_ids: vec![],
+                })
+                .await
+                .unwrap();
+
+            cmd_tx
+                .send(DiscordCommand::ReloadBridges {
+                    added_channel_ids: vec![10, 11],
+                    removed_channel_ids: vec![],
+                    added_webhook_ids: vec![],
+                    removed_webhook_ids: vec![],
+                })
+                .await
+                .unwrap();
+
+            drop(cmd_tx);
+            handle.await.unwrap();
+
+            let mut snapshots = Vec::new();
+            while let Some(ev) = ev_rx.recv().await {
+                snapshots.push(ev);
+            }
+            assert_eq!(
+                snapshots.len(),
+                2,
+                "one snapshot for the single-channel reload + one deduplicated snapshot for the two-channel reload"
+            );
         }
     }
 }

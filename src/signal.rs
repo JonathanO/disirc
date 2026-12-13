@@ -5,7 +5,7 @@ use tokio::sync::mpsc;
 // ---------------------------------------------------------------------------
 
 /// Events sent from the OS signal handler to the main processing task.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlEvent {
     /// Config file should be reloaded (`SIGHUP` received on Unix).
     Reload,
@@ -17,63 +17,71 @@ pub enum ControlEvent {
 // Signal handler
 // ---------------------------------------------------------------------------
 
-/// Spawn a background task that listens for OS signals and forwards them as
-/// [`ControlEvent`]s. Returns the receiving end of the channel.
+/// Install OS signal handlers synchronously and spawn a background task that
+/// forwards them as [`ControlEvent`]s.
 ///
+/// Installing handlers before returning avoids a startup race where signals
+/// arriving before the spawned task is polled would trigger default OS actions.
 /// `SIGHUP` sends [`ControlEvent::Reload`]; `SIGTERM` / `SIGINT` send
 /// [`ControlEvent::Shutdown`].
 pub fn spawn_signal_handler() -> mpsc::Receiver<ControlEvent> {
-    let (tx, rx) = mpsc::channel(1);
-    tokio::spawn(unix_signal_loop(tx));
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let (tx, rx) = mpsc::channel(4);
+    let sighup = signal(SignalKind::hangup())
+        .inspect_err(|e| tracing::error!("failed to install SIGHUP handler: {e}"))
+        .ok();
+    let sigterm = signal(SignalKind::terminate())
+        .inspect_err(|e| tracing::error!("failed to install SIGTERM handler: {e}"))
+        .ok();
+    let sigint = signal(SignalKind::interrupt())
+        .inspect_err(|e| tracing::error!("failed to install SIGINT handler: {e}"))
+        .ok();
+
+    if let (Some(sighup), Some(sigterm), Some(sigint)) = (sighup, sigterm, sigint) {
+        tokio::spawn(unix_signal_loop(tx, sighup, sigterm, sigint));
+    }
     rx
 }
 
-async fn unix_signal_loop(tx: mpsc::Sender<ControlEvent>) {
-    use tokio::signal::unix::{SignalKind, signal};
-
-    let mut sighup = match signal(SignalKind::hangup()) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("failed to install SIGHUP handler: {e}");
-            return;
-        }
-    };
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("failed to install SIGTERM handler: {e}");
-            return;
-        }
-    };
-    let mut sigint = match signal(SignalKind::interrupt()) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::error!("failed to install SIGINT handler: {e}");
-            return;
-        }
-    };
-
+async fn unix_signal_loop(
+    tx: mpsc::Sender<ControlEvent>,
+    mut sighup: tokio::signal::unix::Signal,
+    mut sigterm: tokio::signal::unix::Signal,
+    mut sigint: tokio::signal::unix::Signal,
+) {
     loop {
         let event = tokio::select! {
-            _ = sighup.recv() => {
+            res = sighup.recv() => {
+                if res.is_none() {
+                    break;
+                }
                 tracing::info!("SIGHUP received — queuing config reload");
                 ControlEvent::Reload
             }
-            _ = sigterm.recv() => {
+            res = sigterm.recv() => {
+                if res.is_none() {
+                    break;
+                }
                 tracing::info!("SIGTERM received — initiating graceful shutdown");
                 ControlEvent::Shutdown
             }
-            _ = sigint.recv() => {
+            res = sigint.recv() => {
+                if res.is_none() {
+                    break;
+                }
                 tracing::info!("SIGINT received — initiating graceful shutdown");
                 ControlEvent::Shutdown
             }
         };
-        let is_shutdown = event == ControlEvent::Shutdown;
-        if tx.send(event).await.is_err() {
+        if event == ControlEvent::Shutdown {
+            let _ = tx.send(ControlEvent::Shutdown).await;
             break;
         }
-        if is_shutdown {
-            break;
+        // Coalesce reload signals so back-to-back SIGHUPs cannot block Shutdown.
+        match tx.try_send(ControlEvent::Reload) {
+            Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
 }

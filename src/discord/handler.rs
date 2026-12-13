@@ -256,22 +256,32 @@ pub(crate) fn guild_create_event(
 
 /// Build the [`DiscordEvent::PresenceUpdated`] for a `PRESENCE_UPDATE` payload.
 ///
-/// Extracted from the `presence_update` shim for the same reason as
-/// [`guild_create_event`]: the shim itself is unreachable from unit tests, and
-/// cargo-mutants only emits a coarse "replace with `()`" for it.
-///
-/// Returns `None` for presences without a guild ID (DM-only presences), which
-/// the bridge has no channel to relay to.
-pub(crate) fn presence_update_event(new_data: &Presence) -> Option<DiscordEvent> {
-    // Extract display name from the presence payload's partial user/member.
+/// Only emits `display_name` when the payload carries an explicit guild `nick`
+/// or `global_name`, or when `cached_display_name` was found in the guild cache.
+/// When serenity's cache update fills only `user.name` (leaving `member` and
+/// `global_name` as `None`), emitting `display_name: None` avoids clobbering
+/// the user's real guild nickname or global display name.
+pub(crate) fn presence_update_event(
+    new_data: &Presence,
+    cached_display_name: Option<String>,
+) -> Option<DiscordEvent> {
     let nick = new_data
         .user
         .member
         .as_ref()
-        .and_then(|m| m.nick.as_deref());
-    let global_name = new_data.user.global_name.as_deref();
+        .and_then(|m| m.nick.as_deref())
+        .filter(|s| !s.is_empty());
+    let global_name = new_data
+        .user
+        .global_name
+        .as_deref()
+        .filter(|s| !s.is_empty());
     let username = new_data.user.name.as_deref();
-    let display_name = username.map(|u| resolve_display_name(nick, global_name, u).to_owned());
+    let display_name = match (nick, global_name) {
+        (Some(n), _) => Some(n.to_owned()),
+        (None, Some(g)) => Some(g.to_owned()),
+        (None, None) => cached_display_name,
+    };
 
     tracing::debug!(
         user_id = new_data.user.id.get(),
@@ -297,12 +307,14 @@ pub(crate) fn presence_update_event(new_data: &Presence) -> Option<DiscordEvent>
 /// which cannot be called without a live Gateway `Context`.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum IncomingMessage {
-    /// A direct message. `referenced_message_id` is set when the DM is a reply,
-    /// and the referenced content must be fetched over HTTP before relaying.
+    /// A direct message. `referenced_content` carries inline reply text when
+    /// present in the Gateway payload; `referenced_message_id` is the fallback
+    /// ID for an HTTP fetch if inline content is absent.
     Dm {
         author_id: u64,
         author_name: String,
         content: String,
+        referenced_content: Option<String>,
         referenced_message_id: Option<MessageId>,
         timestamp: Option<jiff::Timestamp>,
     },
@@ -330,24 +342,30 @@ fn message_time(ts: &serenity::model::Timestamp) -> Option<jiff::Timestamp> {
 
 /// Decide how to handle an incoming `MESSAGE_CREATE` and marshal its fields.
 ///
-/// A message with no `guild_id` is a DM.  Note that this classifies only; the
-/// self-filter and bridged-channel checks happen later, in `handle_dm_event`
-/// and `handle_message_event`.
-pub(crate) fn classify_message(msg: &Message) -> IncomingMessage {
+/// Ignores Discord system messages (only `Regular` and `InlineReply` messages
+/// are relayed). A message with no `guild_id` is a DM.
+pub(crate) fn classify_message(msg: &Message) -> Option<IncomingMessage> {
+    use serenity::model::channel::MessageType;
+
+    if !matches!(msg.kind, MessageType::Regular | MessageType::InlineReply) {
+        return None;
+    }
+
     if msg.guild_id.is_none() {
-        IncomingMessage::Dm {
+        Some(IncomingMessage::Dm {
             author_id: msg.author.id.get(),
             author_name: msg.author.name.clone(),
             content: msg.content.clone(),
+            referenced_content: msg.referenced_message.as_ref().map(|m| m.content.clone()),
             referenced_message_id: msg
                 .message_reference
                 .as_ref()
                 .and_then(|msg_ref| msg_ref.message_id),
             timestamp: message_time(&msg.timestamp),
-        }
+        })
     } else {
         let member_nick = msg.member.as_ref().and_then(|m| m.nick.as_deref());
-        IncomingMessage::Guild {
+        Some(IncomingMessage::Guild {
             channel_id: msg.channel_id.get(),
             author_id: msg.author.id.get(),
             author_name: msg.author.name.clone(),
@@ -360,7 +378,7 @@ pub(crate) fn classify_message(msg: &Message) -> IncomingMessage {
             content: msg.content.clone(),
             attachments: msg.attachments.iter().map(|a| a.url.clone()).collect(),
             timestamp: message_time(&msg.timestamp),
-        }
+        })
     }
 }
 
@@ -487,19 +505,32 @@ impl EventHandler for DiscordHandler {
     }
 
     async fn message(&self, ctx: Context, msg: Message) {
-        match classify_message(&msg) {
+        // Guard against startup race before ready() inserts bot_id into self_filter.
+        if msg.author.id == ctx.cache.current_user().id {
+            return;
+        }
+        let Some(incoming) = classify_message(&msg) else {
+            return;
+        };
+        match incoming {
             IncomingMessage::Dm {
                 author_id,
                 author_name,
                 content,
+                referenced_content: inline_ref,
                 referenced_message_id,
                 timestamp,
             } => {
-                let referenced_content = match referenced_message_id {
-                    Some(ref_id) => {
+                // Check self-filter before making any HTTP request for reply context.
+                if self.self_filter.read().await.contains(&author_id) {
+                    return;
+                }
+                let referenced_content = match (inline_ref, referenced_message_id) {
+                    (Some(text), _) => Some(text),
+                    (None, Some(ref_id)) => {
                         fetch_referenced_content(&ctx.http, msg.channel_id, ref_id).await
                     }
-                    None => None,
+                    (None, None) => None,
                 };
                 self.handle_dm_event(
                     author_id,
@@ -533,13 +564,34 @@ impl EventHandler for DiscordHandler {
         }
     }
 
-    async fn presence_update(&self, _ctx: Context, new_data: Presence) {
-        if let Some(event) = presence_update_event(&new_data) {
+    async fn presence_update(&self, ctx: Context, new_data: Presence) {
+        let cached_display_name = new_data.guild_id.and_then(|gid| {
+            let guild = ctx.cache.guild(gid)?;
+            let member = guild.members.get(&new_data.user.id)?;
+            Some(
+                resolve_display_name(
+                    member.nick.as_deref(),
+                    member.user.global_name.as_deref(),
+                    &member.user.name,
+                )
+                .to_owned(),
+            )
+        });
+        if let Some(event) = presence_update_event(&new_data, cached_display_name) {
             let _ = self.event_tx.send(event).await;
         }
     }
 
-    async fn guild_member_addition(&self, _ctx: Context, new_member: Member) {
+    async fn guild_member_addition(&self, ctx: Context, new_member: Member) {
+        let guild_has_bridge = {
+            let bridged = self.bridged_channel_ids.read().await;
+            ctx.cache
+                .guild(new_member.guild_id)
+                .is_none_or(|g| g.channels.keys().any(|cid| bridged.contains(&cid.get())))
+        };
+        if !guild_has_bridge {
+            return;
+        }
         let event = member_addition_event(
             new_member.user.id.get(),
             new_member.guild_id.get(),
@@ -552,11 +604,20 @@ impl EventHandler for DiscordHandler {
 
     async fn guild_member_removal(
         &self,
-        _ctx: Context,
+        ctx: Context,
         guild_id: GuildId,
         user: User,
         _member_data: Option<Member>,
     ) {
+        let guild_has_bridge = {
+            let bridged = self.bridged_channel_ids.read().await;
+            ctx.cache
+                .guild(guild_id)
+                .is_none_or(|g| g.channels.keys().any(|cid| bridged.contains(&cid.get())))
+        };
+        if !guild_has_bridge {
+            return;
+        }
         let _ = self
             .event_tx
             .send(member_removal_event(user.id.get(), guild_id.get()))
@@ -761,7 +822,7 @@ mod tests {
     }
 
     #[test]
-    fn presence_update_event_prefers_nick_then_global_name() {
+    fn presence_update_event_prefers_nick_then_global_name_then_cache() {
         let with_nick = parse_presence(&presence_json(
             Some("100"),
             Some("alice"),
@@ -769,7 +830,7 @@ mod tests {
             Some("Nick"),
         ));
         let Some(DiscordEvent::PresenceUpdated { display_name, .. }) =
-            presence_update_event(&with_nick)
+            presence_update_event(&with_nick, Some("Cached".into()))
         else {
             panic!("expected a PresenceUpdated");
         };
@@ -782,25 +843,35 @@ mod tests {
             None,
         ));
         let Some(DiscordEvent::PresenceUpdated { display_name, .. }) =
-            presence_update_event(&no_nick)
+            presence_update_event(&no_nick, Some("Cached".into()))
         else {
             panic!("expected a PresenceUpdated");
         };
         assert_eq!(display_name.as_deref(), Some("Global"));
 
+        // When payload carries only user.name (no nick/global_name), use the
+        // cached display name or None — never clobber with raw username.
         let bare = parse_presence(&presence_json(Some("100"), Some("alice"), None, None));
-        let Some(DiscordEvent::PresenceUpdated { display_name, .. }) = presence_update_event(&bare)
+        let Some(DiscordEvent::PresenceUpdated { display_name, .. }) =
+            presence_update_event(&bare, Some("GuildNick".into()))
         else {
             panic!("expected a PresenceUpdated");
         };
-        assert_eq!(display_name.as_deref(), Some("alice"));
+        assert_eq!(display_name.as_deref(), Some("GuildNick"));
+
+        let Some(DiscordEvent::PresenceUpdated { display_name, .. }) =
+            presence_update_event(&bare, None)
+        else {
+            panic!("expected a PresenceUpdated");
+        };
+        assert_eq!(display_name, None);
     }
 
     #[test]
     fn presence_update_event_without_guild_id_is_dropped() {
         let presence = parse_presence(&presence_json(None, Some("alice"), None, None));
         assert!(
-            presence_update_event(&presence).is_none(),
+            presence_update_event(&presence, None).is_none(),
             "a presence with no guild has no bridged channel to relay to"
         );
     }
@@ -814,7 +885,7 @@ mod tests {
             username,
             display_name,
             ..
-        }) = presence_update_event(&presence)
+        }) = presence_update_event(&presence, None)
         else {
             panic!("expected a PresenceUpdated");
         };
@@ -885,13 +956,13 @@ mod tests {
     fn classify_message_without_guild_id_is_a_dm() {
         let msg = parse_message(&message_json(None, None, None, None, &[]));
 
-        let IncomingMessage::Dm {
+        let Some(IncomingMessage::Dm {
             author_id,
             author_name,
             content,
             referenced_message_id,
             ..
-        } = classify_message(&msg)
+        }) = classify_message(&msg)
         else {
             panic!("expected a Dm");
         };
@@ -906,10 +977,10 @@ mod tests {
     fn classify_message_dm_reply_carries_referenced_id() {
         let msg = parse_message(&message_json(None, Some("77"), None, None, &[]));
 
-        let IncomingMessage::Dm {
+        let Some(IncomingMessage::Dm {
             referenced_message_id,
             ..
-        } = classify_message(&msg)
+        }) = classify_message(&msg)
         else {
             panic!("expected a Dm");
         };
@@ -927,7 +998,7 @@ mod tests {
             &["https://cdn.example/a.png", "https://cdn.example/b.png"],
         ));
 
-        let IncomingMessage::Guild {
+        let Some(IncomingMessage::Guild {
             channel_id,
             author_id,
             author_name,
@@ -935,7 +1006,7 @@ mod tests {
             content,
             attachments,
             ..
-        } = classify_message(&msg)
+        }) = classify_message(&msg)
         else {
             panic!("expected a Guild message");
         };
@@ -959,13 +1030,14 @@ mod tests {
     fn classify_message_guild_falls_back_through_display_names() {
         let with_global =
             parse_message(&message_json(Some("100"), None, None, Some("Global"), &[]));
-        let IncomingMessage::Guild { display_name, .. } = classify_message(&with_global) else {
+        let Some(IncomingMessage::Guild { display_name, .. }) = classify_message(&with_global)
+        else {
             panic!("expected a Guild message");
         };
         assert_eq!(display_name, "Global", "global_name wins when no nick");
 
         let bare = parse_message(&message_json(Some("100"), None, None, None, &[]));
-        let IncomingMessage::Guild { display_name, .. } = classify_message(&bare) else {
+        let Some(IncomingMessage::Guild { display_name, .. }) = classify_message(&bare) else {
             panic!("expected a Guild message");
         };
         assert_eq!(display_name, "alice", "username is the last resort");
@@ -978,8 +1050,17 @@ mod tests {
         let msg = parse_message(&message_json(Some("100"), Some("77"), None, None, &[]));
         assert!(matches!(
             classify_message(&msg),
-            IncomingMessage::Guild { .. }
+            Some(IncomingMessage::Guild { .. })
         ));
+    }
+
+    #[test]
+    fn classify_message_drops_system_messages() {
+        let mut payload = message_json(Some("100"), None, None, None, &[]);
+        // Type 6 = ChannelPinnedMessage
+        payload["type"] = serde_json::json!(6);
+        let msg = parse_message(&payload);
+        assert_eq!(classify_message(&msg), None);
     }
 
     // ---------------------------------------------------------------------------

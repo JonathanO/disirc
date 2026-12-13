@@ -63,8 +63,6 @@ pub async fn start_unrealircd() -> IrcContainer {
 
     // On Docker Desktop (Windows/macOS), containers may not be reachable on
     // 127.0.0.1 — use get_host() to get the correct address.
-    // On Docker Desktop (Windows/macOS), containers may not be reachable on
-    // 127.0.0.1 — use get_host() to get the correct address.
     let host = container
         .get_host()
         .await

@@ -175,7 +175,7 @@ fn spawn_full_bridge(config: &Config) -> FullBridge {
     let discord_config = config.discord.clone();
     let bridges = config.bridges.clone();
     let discord_handle = tokio::spawn(async move {
-        run_discord(&discord_config, &bridges, discord_event_tx, discord_cmd_rx).await;
+        let _ = run_discord(&discord_config, &bridges, discord_event_tx, discord_cmd_rx).await;
     });
 
     FullBridge {
@@ -183,50 +183,6 @@ fn spawn_full_bridge(config: &Config) -> FullBridge {
         irc_handle,
         discord_handle,
         _control_tx: control_tx,
-    }
-}
-
-/// Wait for the S2S link to appear in LINKS, same as Layer 3.
-async fn wait_for_bridge_in_links(
-    client: &mut helpers::TestIrcClient,
-    bridge_name: &str,
-    timeout_secs: u64,
-) {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    loop {
-        client.send("LINKS").await;
-        let poll_end = tokio::time::Instant::now() + Duration::from_secs(1);
-        let mut found = false;
-        let mut end_of_links = false;
-        while !end_of_links {
-            let remaining = poll_end
-                .checked_duration_since(tokio::time::Instant::now())
-                .unwrap_or(Duration::ZERO);
-            if remaining.is_zero() {
-                break;
-            }
-            let Some(line) = client.read_line_timeout(remaining).await else {
-                break;
-            };
-            if let Some(token) = line.strip_prefix("PING :") {
-                client.send(&format!("PONG :{token}")).await;
-                continue;
-            }
-            if line.contains(bridge_name) {
-                found = true;
-            }
-            if line.contains(" 365 ") {
-                end_of_links = true;
-            }
-        }
-        if found {
-            return;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "Timed out after {timeout_secs}s: {bridge_name:?} not found in LINKS"
-        );
-        tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
 
@@ -252,7 +208,10 @@ async fn e2e_discord_suite() {
             .await;
     client.join(&secrets.webhook_irc_channel).await;
     client.join(&secrets.plain_irc_channel).await;
-    wait_for_bridge_in_links(&mut client, "bridge.test.net", 15).await;
+    client.wait_for_bridge_in_links("bridge.test.net", 15).await;
+
+    let webhook_discord = DiscordTestClient::new(&secrets.test_token, secrets.webhook_channel_id);
+    let plain_discord = DiscordTestClient::new(&secrets.test_token, secrets.plain_channel_id);
 
     // Verify pseudoclients are present in the channel.  Depending on timing,
     // they may have arrived before or after our JOIN — so we request NAMES
@@ -263,8 +222,7 @@ async fn e2e_discord_suite() {
 
     // --- Discord → IRC (webhook channel) ---
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.webhook_channel_id);
-        discord.send_message("suite-webhook-d2i").await;
+        webhook_discord.send_message("suite-webhook-d2i").await;
         client
             .expect_line_containing("suite-webhook-d2i", Duration::from_secs(10))
             .await;
@@ -272,23 +230,24 @@ async fn e2e_discord_suite() {
 
     // --- IRC → Discord (webhook channel) ---
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.webhook_channel_id);
-        let anchor = discord.latest_message_id().await;
+        let anchor = webhook_discord.latest_message_id().await;
 
         client
             .send_privmsg(&secrets.webhook_irc_channel, "suite-webhook-i2d")
             .await;
 
-        let msg = discord
+        let msg = webhook_discord
             .poll_messages_containing(&anchor, "suite-webhook-i2d", Duration::from_secs(10))
             .await;
         assert!(
             msg.author.bot,
             "expected webhook message (bot=true), got bot=false"
         );
+        // Webhook usernames include a ZWSP after the first character to avoid
+        // pinging IRC users if Discord mirrors them.
         assert_eq!(
-            msg.author.username, "testbot",
-            "webhook username should match IRC nick"
+            msg.author.username, "t\u{200B}estbot",
+            "webhook username should match ping-fixed IRC nick"
         );
         // Webhook path: message content is the raw text, no **[nick]** prefix.
         assert_eq!(
@@ -299,8 +258,9 @@ async fn e2e_discord_suite() {
 
     // --- Formatting (webhook channel) ---
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.webhook_channel_id);
-        discord.send_message("**bold** *italic* `code`").await;
+        webhook_discord
+            .send_message("**bold** *italic* `code`")
+            .await;
 
         let line = client
             .expect_line_containing("bold", Duration::from_secs(10))
@@ -309,12 +269,19 @@ async fn e2e_discord_suite() {
             line.contains('\x02'),
             "expected IRC bold control code (\\x02) in: {line:?}"
         );
+        assert!(
+            line.contains('\x1d'),
+            "expected IRC italic control code (\\x1d) in: {line:?}"
+        );
+        assert!(
+            line.contains('\x11'),
+            "expected IRC monospace control code (\\x11) in: {line:?}"
+        );
     }
 
     // --- Discord → IRC (plain channel) ---
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.plain_channel_id);
-        discord.send_message("suite-plain-d2i").await;
+        plain_discord.send_message("suite-plain-d2i").await;
         client
             .expect_line_containing("suite-plain-d2i", Duration::from_secs(10))
             .await;
@@ -322,18 +289,17 @@ async fn e2e_discord_suite() {
 
     // --- IRC → Discord (plain channel) ---
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.plain_channel_id);
-        let anchor = discord.latest_message_id().await;
+        let anchor = plain_discord.latest_message_id().await;
 
         client
             .send_privmsg(&secrets.plain_irc_channel, "suite-plain-i2d")
             .await;
 
-        let msg = discord
+        let msg = plain_discord
             .poll_messages_containing(&anchor, "suite-plain-i2d", Duration::from_secs(10))
             .await;
         // Plain path: message has exactly one **[nick]** prefix followed by content.
-        // The nick is ping-fixed (ZWNJ after first char), so check structure not exact nick.
+        // The nick is ping-fixed (ZWSP after first char), so check structure not exact nick.
         assert!(
             msg.content.starts_with("**["),
             "plain message must start with **[nick]** prefix, got: {:?}",
@@ -354,8 +320,7 @@ async fn e2e_discord_suite() {
 
     // --- Formatting (plain channel) ---
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.plain_channel_id);
-        discord.send_message("**bold** *italic* `code`").await;
+        plain_discord.send_message("**bold** *italic* `code`").await;
 
         let line = client
             .expect_line_containing("bold", Duration::from_secs(10))
@@ -364,6 +329,14 @@ async fn e2e_discord_suite() {
             line.contains('\x02'),
             "expected IRC bold control code (\\x02) in: {line:?}"
         );
+        assert!(
+            line.contains('\x1d'),
+            "expected IRC italic control code (\\x1d) in: {line:?}"
+        );
+        assert!(
+            line.contains('\x11'),
+            "expected IRC monospace control code (\\x11) in: {line:?}"
+        );
     }
 
     // --- Discord → IRC mention resolution ---
@@ -371,9 +344,8 @@ async fn e2e_discord_suite() {
     // The test bot sends a message containing its own user mention `<@id>`.
     // The bridge should resolve it to the bot's display name on IRC.
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.webhook_channel_id);
         // Send a probe message to discover the test bot's user ID.
-        let probe = discord.send_message("mention-probe").await;
+        let probe = webhook_discord.send_message("mention-probe").await;
         let test_bot_id = &probe.author.id;
         let test_bot_name = &probe.author.username;
         client
@@ -381,7 +353,7 @@ async fn e2e_discord_suite() {
             .await;
 
         // Now send a message that mentions the test bot by ID.
-        discord
+        webhook_discord
             .send_message(&format!("hello <@{test_bot_id}>!"))
             .await;
 
@@ -405,23 +377,18 @@ async fn e2e_discord_suite() {
     // it to a Discord `<@user_id>` mention.  We use the test bot's pseudoclient
     // since it has a known Discord user ID.
     {
-        let discord = DiscordTestClient::new(&secrets.test_token, secrets.plain_channel_id);
-        // Discover the test bot's pseudoclient nick by sending a probe and
-        // checking what JOIN'd the channel.  The test bot's Discord user should
-        // have a pseudoclient from the guild_create snapshot.
-        let probe = discord.send_message("nick-probe").await;
+        // Discover the test bot's user ID and username by sending a probe.
+        let probe = plain_discord.send_message("nick-probe").await;
         let test_bot_id = &probe.author.id;
         client
             .expect_line_containing("nick-probe", Duration::from_secs(10))
             .await;
 
-        // Find the pseudoclient's nick.  It's based on the test bot's username
-        // with a ping-fix ZWSP after the first character.  For mentioning from
-        // IRC, we use the original username (without ZWSP) — the resolver does
-        // case-insensitive matching.
+        // Pseudoclient IRC nicks are sanitized from the Discord username
+        // (without ZWSP). The resolver matches IRC nicks case-insensitively.
         let test_bot_name = &probe.author.username;
 
-        let anchor = discord.latest_message_id().await;
+        let anchor = plain_discord.latest_message_id().await;
         client
             .send_privmsg(
                 &secrets.plain_irc_channel,
@@ -429,7 +396,7 @@ async fn e2e_discord_suite() {
             )
             .await;
 
-        let msg = discord
+        let msg = plain_discord
             .poll_messages_containing(&anchor, "are you there", Duration::from_secs(10))
             .await;
         assert!(

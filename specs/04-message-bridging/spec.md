@@ -20,7 +20,7 @@ Each `[[bridge]]` entry pairs one Discord channel with one IRC channel. Messages
    :<uid> PRIVMSG #channel :<formatted-text>
    ```
 7. If there are attachments, send each attachment URL as an additional `PRIVMSG` line.
-8. If IRCv3 `server-time` is negotiated with the uplink, include the Discord message timestamp:
+8. If the uplink negotiated `PROTOCTL MTAGS`, include the Discord message timestamp:
    ```
    @time=2024-01-15T12:34:56.789Z :<uid> PRIVMSG #channel :<text>
    ```
@@ -34,9 +34,9 @@ The message appears on IRC as if the Discord user themselves sent it — no brac
 | Whitespace-only message | Skip (do not relay) |
 | Attachment with no text | Send each attachment URL as a `PRIVMSG`; no text line |
 | Text + attachments | Send text first, then each attachment URL as separate `PRIVMSG` lines |
-| Sticker only | Send `[sticker: <name>]` as the message text |
+| Sticker only | Skip (do not relay) |
 | Custom emoji `<:name:id>` | Reduce to `:name:` (see `05-formatting.md`) |
-| Multi-line message | Each non-empty line sent as a separate `PRIVMSG` (max 5 lines; remainder truncated with `[+N more lines]`) |
+| Multi-line message | Each non-empty line sent as a separate `PRIVMSG` (max 5 content lines, plus a 6th `[+N more lines]` summary line when truncated) |
 
 ## IRC → Discord
 
@@ -47,23 +47,23 @@ The message appears on IRC as if the Discord user themselves sent it — no brac
 ### Preferred path: webhook
 
 If the channel has a `webhook_url` configured:
-- Send via webhook with `username` set to the IRC nick (truncated/padded to 2–32 chars) and the configured `avatar_url` if present.
-- Pass `allowed_mentions: { parse: [] }` to suppress `@everyone`/`@here`.
-- On webhook send failure, fall back to the plain channel send path and log at `WARN`.
+- Execute the webhook directly with `username` set to the sanitized ping-fixed IRC nick (max 32 chars, 1-char nicks padded with `_`, forbidden substrings broken with ZWSP).
+- Pass `allowed_mentions: { "parse": ["users"] }` so explicit `<@user_id>` mentions ping users while `@everyone`, `@here`, and `<@&role_id>` are suppressed. Also insert ZWSP in `@everyone`/`@here` as defense-in-depth.
+- On webhook execution failure, log at `WARN` and fall back to the plain channel send path.
 
 ### Fallback path: plain channel send
 
-If no webhook is configured, or the webhook send fails:
+If no webhook is configured, or webhook execution fails:
 - Format as `**[nick]** message text` and send via `channel.send()`.
-- Suppress `@everyone`/`@here` by inserting a zero-width space (`U+200B`) after the `@`.
+- Pass `allowed_mentions: { "parse": ["users"] }` and insert a zero-width space (`U+200B`) after `@` in `@everyone` and `@here` before truncating to 2,000 characters.
 
 ### IRC event types
 
 | IRC event | Discord output |
 |-----------|---------------|
 | `PRIVMSG` | Normal message (webhook or plain) |
-| `NOTICE` | Message wrapped in `*...*` (italic) |
-| `ACTION` (/me) | Message prefixed with `* nick ` and sent as plain text |
+| `NOTICE` | Message wrapped in `*...*` (italic); CTCP `ACTION` is not parsed on `NOTICE` |
+| `ACTION` (`/me` on `PRIVMSG`) | Formatted as `* nick action*` and sent on the plain channel path (`webhook_url: None`) |
 
 ### Ping-fix
 

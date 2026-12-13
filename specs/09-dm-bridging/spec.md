@@ -6,30 +6,32 @@ Bridge private messages between IRC `/msg` and Discord DMs.
 
 When an IRC user sends a private message to a Discord user's pseudoclient, the bridge forwards it as a Discord DM from the bridge bot. When a Discord user DMs the bridge bot, the bridge forwards it as an IRC PRIVMSG from the Discord user's pseudoclient to the addressed IRC user.
 
-This feature is **opt-in** via the `dm_bridging` config option (default: `false`). When disabled, private messages to pseudoclients are silently dropped (current v1 behaviour).
+This feature is **enabled by default** via `pseudoclients.dm_bridging = true`. When disabled (`dm_bridging = false`), private messages to pseudoclients and Discord DMs to the bot are silently dropped.
 
 ## Configuration
 
 ```toml
-[formatting]
-dm_bridging = false   # default: false (opt-in)
+[pseudoclients]
+dm_bridging = true   # default: true
 ```
 
 When `dm_bridging = true`, the bridge:
-- Requires the `DIRECT_MESSAGES` gateway intent (bit 12, not privileged)
 - Relays IRC private messages to Discord DMs
 - Relays Discord DMs to IRC private messages
+
+The `DIRECT_MESSAGES` gateway intent (bit 12, not privileged) is always included in the Discord client intents; `dm_bridging` controls whether the bridge routes DM events.
 
 ## IRC → Discord
 
 When an IRC user sends `PRIVMSG <pseudoclient_uid> :text`:
 
 1. The bridge receives `S2SEvent::MessageReceived` with the pseudoclient UID as `target`.
-2. Look up the pseudoclient by UID → get the Discord user ID.
-3. Open (or reuse) a DM channel with that Discord user via `POST /users/@me/channels`.
-4. Send the message to the DM channel via `POST /channels/{dm_channel_id}/messages`.
-5. Format: `**[irc_nick]** text` — same as the plain channel path. Webhooks are not available in DMs.
-6. Apply the same formatting pipeline as channel messages: IRC control codes → Discord markdown, mention resolution, `@everyone`/`@here` suppression.
+2. Filter: skip if `from_uid` starts with our own `SID` (loop prevention).
+3. Look up the pseudoclient by UID → get the Discord user ID.
+4. Open (or reuse from the per-user DM channel cache) a DM channel with that Discord user via `POST /users/@me/channels`.
+5. Send the message to the DM channel via `POST /channels/{dm_channel_id}/messages` with `allowed_mentions: { "parse": ["users"] }`.
+6. Format: `**[ping_fixed_nick]** text` — same as the plain channel path. Webhooks are not available in DMs.
+7. Apply the same formatting pipeline as channel messages: mention resolution, IRC control codes → Discord markdown, `@everyone`/`@here` suppression, and 2,000-character truncation.
 
 ### Sender identity
 
@@ -58,7 +60,7 @@ Discord DMs have no inherent concept of "who on IRC am I talking to." The bridge
 
 #### 1. Reply context
 
-If the DM is a reply to a previous message (has `message_reference`), look up the referenced message. If it was a relayed IRC→Discord DM (formatted as `**[nick]** text`), extract the IRC nick from the `**[nick]**` prefix. This is the target.
+If the DM is a reply to a previous message, check `msg.referenced_message` inline first (avoiding an extra REST call when Discord includes it), and fall back to fetching the referenced message via REST only when absent (after `self_filter` has passed). If the referenced message was a relayed IRC→Discord DM (formatted as `**[nick]** text`), extract the IRC nick from the `**[nick]**` prefix and strip any ping-fix zero-width space (`\u{200B}`). If that IRC user is no longer online, reply with an explicit offline error message instead of syntax help.
 
 This enables natural conversational flow:
 - IRC user Bob sends `/msg AlicePseudoclient hello`
@@ -80,27 +82,19 @@ If neither mechanism identifies a target, the bridge bot replies to the DM with 
 
 > To message an IRC user, reply to one of their messages or start your message with `nick: text`.
 
-This message is sent once per unresolvable DM (not repeated for every message).
-
 ### Sender identity
 
-The PRIVMSG is sent from the Discord user's **pseudoclient** on IRC. From the IRC user's perspective, it looks like the Discord user is directly `/msg`ing them — which is the correct mental model.
+The PRIVMSG is sent from the Discord user's **pseudoclient** on IRC (all formatted lines of a multi-line DM are relayed, up to 5 content lines plus `[+N more lines]`). From the IRC user's perspective, it looks like the Discord user is directly `/msg`ing them — which is the correct mental model.
 
 ### Pseudoclient availability
 
-If the Discord user doesn't have an active pseudoclient (e.g., they're offline and no pseudoclient was created), the bridge cannot send the PRIVMSG. In this case, reply with an error:
+If the Discord user does not have an active pseudoclient (or their pseudoclient is pending reintroduction after a `KILL`), the bridge cannot send the PRIVMSG. In this case, reply with an error:
 
 > Unable to relay message — you don't have an active IRC presence. Send a message in a bridged channel first.
 
 ### Message reference tracking
 
-To support reply-based addressing, the bridge must track which outbound DM messages correspond to which IRC user. Two approaches:
-
-**Option A: Parse the prefix** — when looking up a referenced message, fetch it from Discord's API and parse the `**[nick]**` prefix. Simple, no state needed, but requires an API call per reply.
-
-**Option B: In-memory map** — maintain a `HashMap<MessageId, String>` mapping outbound DM message IDs to IRC nicks. Avoids API calls but grows unbounded. Should be bounded (e.g., LRU cache with 1000 entries per DM channel).
-
-Recommendation: **Option A** for simplicity. The API call is cheap (single GET) and replies are infrequent compared to channel traffic. Option B can be added later if the API call becomes a bottleneck.
+`disirc` parses the `**[nick]**` prefix (stripping `\u{200B}`) from `msg.referenced_message` when Discord includes it inline, falling back to a single REST `GET` when needed. This requires no unbounded message-ID cache.
 
 ## Formatting
 
@@ -126,23 +120,23 @@ No `**[nick]**` prefix — the PRIVMSG source is the pseudoclient itself.
 
 ## Gateway intent
 
-The `DIRECT_MESSAGES` intent (bit 12 = 4096) must be added to the gateway identify payload when `dm_bridging` is enabled. This intent is **not privileged** and does not require Discord developer portal approval.
+The `DIRECT_MESSAGES` intent (bit 12 = 4096) is always enabled in the gateway identify payload. This intent is **not privileged** and does not require Discord developer portal approval.
 
 ## Self-message filtering
 
-The bridge bot's own DMs must not be relayed back. The existing `self_filter` (which contains the bot's user ID) handles this — DM `MESSAGE_CREATE` events from the bot itself are already filtered.
+The bridge bot's own DMs must not be relayed back. The existing `self_filter` (plus `ctx.cache.current_user().id`) handles this — DM `MESSAGE_CREATE` events from the bot itself are filtered before any REST lookup.
 
-## Privacy and opt-in
+## Privacy and opt-out
 
-- DM bridging is **disabled by default** (`dm_bridging = false`).
-- When enabled, Discord users receive DMs from the bridge bot without explicit consent. This is inherent to Discord's bot DM model. The bridge operator should inform users that DM bridging is active.
+- DM bridging is **enabled by default** (`pseudoclients.dm_bridging = true`). Operators can disable it by setting `dm_bridging = false` under `[pseudoclients]`.
+- When enabled, Discord users receive DMs from the bridge bot when an IRC user `/msg`s their pseudoclient. The bridge operator should inform users that DM bridging is active.
 - Discord users can block the bridge bot to stop receiving DMs. The bridge handles 403 responses gracefully.
 
 ## Scope limitations
 
 - **No group DMs**: Only 1:1 DMs between the bridge bot and a Discord user. Group DMs are not supported.
 - **No DM history**: The bridge does not replay past IRC messages when a DM channel is opened. Only live messages are relayed.
-- **No offline delivery**: If the IRC user is not connected when a Discord DM arrives, the message is dropped (IRC has no offline message store). A warning could be sent back to the Discord user.
+- **No offline delivery**: If the target IRC user is not connected when a Discord DM reply arrives, the bridge replies to the Discord user with an offline notice.
 - **Single bridge bot**: All DMs go through one bot account. The IRC user's identity is embedded in the message text, not the sender.
 
 ## References

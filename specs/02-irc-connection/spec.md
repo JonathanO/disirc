@@ -28,9 +28,8 @@ valid UTF-8 and modern IRC networks overwhelmingly use UTF-8.
 
 ## Protocol-agnostic types
 
-These types live in `src/s2s_event.rs` (or `src/irc_connection/types.rs` —
-exact path TBD at implementation time). They must not reference any
-UnrealIRCd-specific types.
+These types live in `src/irc/types.rs`. They must not reference any
+UnrealIRCd-specific wire types.
 
 ### `S2SEvent` — inbound (connection module → processing task)
 
@@ -39,13 +38,13 @@ S2SEvent::LinkUp
     // Handshake complete; link is ready for burst.
 
 S2SEvent::LinkDown { reason: String }
-    // Link lost or closed; processing task should discard all IRC state.
+    // Link lost or closed; processing task clears all IRC state.
 
 S2SEvent::UserIntroduced {
     uid: String,       // 9-char UID
     nick: String,
     ident: String,
-    host: String,      // displayed hostname (cloak or real)
+    host: String,      // displayed hostname (vhost if != "*", else cloaked_host if != "*", else real host)
     server_sid: String,
     realname: String,
 }
@@ -54,18 +53,19 @@ S2SEvent::UserNickChanged { uid: String, new_nick: String }
 
 S2SEvent::UserQuit { uid: String, reason: String }
 
+S2SEvent::UserKilled { uid: String, reason: String }
+    // Operator KILL removed the user from the network.
+
 S2SEvent::ServerIntroduced { sid: String, name: String }
 
 S2SEvent::ServerQuit { sid: String, reason: String }
-    // Processing task must remove the server and all users homed to it.
+    // `sid` holds the server name or SID from the wire SQUIT.
+    // Processing task removes the server and all users homed to it.
 
 S2SEvent::ChannelBurst {
     channel: String,
     ts: u64,
-    members: Vec<(String, MemberPrefix)>,  // (uid, prefix)
 }
-
-S2SEvent::UserJoined { uid: String, channel: String }
 
 S2SEvent::UserParted { uid: String, channel: String, reason: Option<String> }
 
@@ -95,14 +95,12 @@ S2SEvent::AwayCleared { uid: String }
 
 S2SEvent::NickForced { uid: String, new_nick: String }
     // Services-forced nick change (SVSNICK on the wire).
-    // Processing task must update PseudoclientManager if this UID is ours.
+    // Processing task updates PseudoclientManager if this UID is ours,
+    // or updates external nick state otherwise.
 
 S2SEvent::BurstComplete
     // Uplink has sent EOS; its burst is fully received.
-    // Processing task may now emit S2SCommand::BurstComplete.
 ```
-
-`MemberPrefix` is an enum: `Owner`, `Admin`, `Op`, `HalfOp`, `Voice`, `None`.
 
 ### `S2SCommand` — outbound (processing task → connection module)
 
@@ -134,11 +132,7 @@ S2SCommand::SendMessage {
     timestamp: Option<jiff::Timestamp>,  // emitted as @time= tag if MTAGS active
 }
 
-S2SCommand::SendNotice {
-    from_uid: String,
-    target: String,
-    text: String,
-}
+S2SCommand::ChangeNick { uid: String, new_nick: String }
 
 S2SCommand::SetAway { uid: String, reason: String }
 
@@ -159,27 +153,36 @@ or respond to keepalive explicitly.
 
 ### TCP / TLS
 
-The connection uses `tokio-rustls` for TLS. Whether to use TLS is determined
-by the config (`irc.tls = true/false`). The config may optionally supply a
-client certificate for mutual TLS authentication (`link_cert_path`,
-`link_key_path`); if present, `PASS :*` is sent instead of the real password.
+The connection uses `tokio-rustls` with the explicit `aws-lc-rs` crypto
+provider when `irc.tls = true`. UnrealIRCd S2S links commonly use self-signed
+certificates, so `disirc` uses a custom verifier (`AcceptAnyCert`) that skips
+CA chain validation while still verifying TLS 1.2 and TLS 1.3 handshake
+signatures. Both the TCP connect and the TLS handshake are bounded by
+`irc.connect_timeout`. Authentication uses the configured `irc.link_password`.
 
 ### Line framing
 
-- Lines are `\r\n` terminated.
-- Maximum incoming line length: 4096 bytes (MTAGS extended limit).
-- Lines longer than 4096 bytes are dropped with a `WARN` log; the connection
-  remains open.
+- Lines are `\r\n` terminated (bare `\n` is accepted on read).
+- `LineReader::next_line` uses a persistent internal buffer with `fill_buf`
+  and `consume` so reads are cancellation-safe inside `tokio::select!` and
+  memory-bounded. Incomplete trailing bytes at EOF are dropped.
+- Maximum incoming line length: 24,576 bytes (`8,191` tag bytes + `1` space +
+  `16,384` `BIGLINES` body bytes).
+- Lines longer than 24,576 bytes are discarded with a `WARN` log; the reader
+  drains until the next `\n` and keeps the connection open.
 - The reader produces `String` values (UTF-8, invalid bytes replaced).
-- The writer serialises `IrcMessage` via its `Display` impl (which appends
-  `\r\n`) and writes the result to the socket.
+- The writer serialises `IrcMessage` via `to_wire_with_biglines(biglines_active)`
+  and returns a typed `WriteError` (`Serialize` or `Io`). Outbound limits are
+  up to 8,191 tag bytes plus up to 16,382 body bytes (excluding `\r\n`) when
+  `BIGLINES` is negotiated, or 510 body bytes otherwise.
 
 ---
 
 ## Handshake
 
 The handshake is an UnrealIRCd-specific state machine that runs inside the
-connection module. No `S2SEvent` is emitted until `LinkUp`.
+connection module and is bounded by `irc.connect_timeout`. No `S2SEvent` is
+emitted until `LinkUp`.
 
 ### 1. Outgoing authentication
 
@@ -188,7 +191,7 @@ Immediately after connection, `disirc` sends:
 ```
 PASS :<link_password>
 PROTOCTL EAUTH=<link_name>
-PROTOCTL NOQUIT NICKv2 SJOIN SJ3 CLK TKLEXT2 NICKIP ESVID MLOCK EXTSWHOIS MTAGS
+PROTOCTL NOQUIT NICKv2 SJOIN SJ3 CLK TKLEXT2 NICKIP ESVID MLOCK EXTSWHOIS MTAGS BIGLINES
 PROTOCTL SID=<our_sid>
 SERVER <link_name> 1 :<description>
 ```
@@ -197,7 +200,6 @@ Ordering constraints:
 - `EAUTH=<link_name>` **must be its own PROTOCTL line sent before any other
   PROTOCTL tokens** — UnrealIRCd uses it for early identification.
 - `SID=<our_sid>` must be sent before `SERVER`.
-- When using TLS client certificate authentication, send `PASS :*`.
 
 ### 2. Receive uplink credentials
 
@@ -205,14 +207,17 @@ UnrealIRCd responds with its own `PASS`, `PROTOCTL`, and `SERVER` lines.
 `disirc` must:
 
 - Verify the received `PASS` matches the configured `link_password`. If it
-  does not, send `ERROR :Bad password`, close the connection, and **exit** —
-  this is a misconfiguration, not a transient failure.
+  does not, send `ERROR :Bad password`, close the connection, log `ERROR`, and
+  retry with exponential backoff.
 - Record the uplink's SID from its `PROTOCTL SID=` line.
-- Record whether the uplink advertised `MTAGS` — used to gate `@time=` tag
-  emission on outbound messages.
+- Record whether the uplink advertised `MTAGS` (gates `@time=` tag emission)
+  and `BIGLINES` (selects the 16,382-byte vs. 510-byte outbound body limit).
+- Complete the handshake only when the uplink's `SERVER` line arrives (not
+  `SID`).
 
-If the uplink sends `ERROR` at any point during the handshake, log at `ERROR`
-and **exit** (fatal — see spec-00 error handling policy).
+If the uplink sends `ERROR` during the handshake, log at `ERROR`, close the
+connection, and reconnect with exponential backoff. Once a handshake succeeds,
+reset the backoff attempt counter to `0`.
 
 ### 3. Burst
 
@@ -263,7 +268,7 @@ then query `PseudoclientManager` and begin sending `IntroduceUser` commands.
 
 | Wire message | `S2SEvent` emitted |
 |---|---|
-| `PING :<token>` | _(handled internally — PONG sent immediately, no event)_ |
+| `PING :<token>` or `PING <origin> <dest>` | _(handled internally — PONG echoes `origin` immediately, no event)_ |
 | `:<uid> PRIVMSG <target> :<text>` | `MessageReceived` |
 | `:<uid> NOTICE <target> :<text>` | `NoticeReceived` |
 | `:<uid> NICK <newnick> :<ts>` | `UserNickChanged` |
@@ -272,14 +277,19 @@ then query `PseudoclientManager` and begin sending `IntroduceUser` commands.
 | `:<uid> AWAY` | `AwayCleared` |
 | `:<uid> PART <#channel> [:<reason>]` | `UserParted` |
 | `:<uid> KICK <#channel> <target> [:<reason>]` | `UserKicked` |
+| `:<src> KILL <target> :<reason>` | `UserKilled` |
 | `:<sid> UID <...>` | `UserIntroduced` |
-| `:<sid> SJOIN <...>` | `UserJoined` (post-burst single-member) or `ChannelBurst` |
+| `:<sid> SJOIN <...>` | `ChannelBurst` (carries channel name and TS; list-mode entries `&`/`"`/`'` are ignored) |
 | `:<sid> SID <...>` | `ServerIntroduced` |
-| `:<sid> SQUIT <...>` | `ServerQuit` |
-| `SVSNICK <uid> <newnick> :<ts>` | `NickForced` |
+| `:<src> SQUIT <server> [:<reason>]` | `ServerQuit` |
+| `SVSNICK <uid> <newnick> [:<ts>]` | `NickForced` |
+| `:<sid> EOS` | `BurstComplete` |
 | `ERROR :<msg>` | `LinkDown` (then close + begin reconnect backoff) |
 
-All other commands are logged at `DEBUG` and produce no event.
+Inbound commands that require a source (`UID`, `NICK`, `QUIT`, `PART`,
+`PRIVMSG`, `NOTICE`, `AWAY`) are ignored with a `WARN` log if the prefix is
+missing. All other commands (including post-burst `JOIN`, `MODE`, `TOPIC`,
+`TKL`, `NETINFO`) are logged at `DEBUG` and produce no event.
 
 ### Outbound (`S2SCommand` → wire)
 
@@ -290,13 +300,14 @@ All other commands are logged at `DEBUG` and produce no event.
 | `QuitUser { uid, reason }` | `:<uid> QUIT :<reason>` |
 | `PartChannel { uid, channel, reason }` | `:<uid> PART <channel> [:<reason>]` |
 | `SendMessage { from_uid, target, text, timestamp }` | `[@time=<ts>] :<from_uid> PRIVMSG <target> :<text>` |
-| `SendNotice { from_uid, target, text }` | `:<from_uid> NOTICE <target> :<text>` |
+| `ChangeNick { uid, new_nick }` | `:<uid> NICK <new_nick> <ts>` |
 | `SetAway { uid, reason }` | `:<uid> AWAY :<reason>` |
 | `ClearAway { uid }` | `:<uid> AWAY` |
 | `BurstComplete` | `:<our_sid> EOS` |
 
 `@time=` tags are only emitted on `SendMessage` when the uplink advertised
-`MTAGS` during handshake.
+`MTAGS` during handshake. If multiple `@time=` tags appear on an inbound
+message, the last one wins per IRCv3 rules.
 
 ### Message tag handling
 
@@ -323,9 +334,10 @@ values.
 
 State to track:
 
-- All known IRC users: `uid → { nick, ident, host, server_sid }`
-- All channel members: `channel → Set<uid>`
-- Uplink MTAGS capability: `bool` (set at handshake, used to gate `@time=` emission)
+- All known external IRC users: `uid → nick` and `uid → server_sid`
+- Known IRC servers: `server_name (lowercased) → sid` (for `SQUIT` cleanup)
+- Channel creation timestamps: `channel (lowercased) → ts` (keeping the lower TS)
+- Uplink `MTAGS` and `BIGLINES` capabilities (tracked in the connection module)
 
 This state is used for:
 
@@ -363,29 +375,11 @@ On any link failure (`LinkDown`, socket error, ping timeout):
    simultaneously.
 4. Reconnect and repeat the full handshake and burst sequence.
 
-While the link is down, `S2SCommand` values sent by the processing task are
-dropped. The processing task is responsible for discarding in-memory IRC state
-on receipt of `LinkDown` and re-requesting burst on the next `LinkUp`.
-
----
-
-## Known mutation-equivalent cases
-
-The following mutants are excluded from the zero-surviving-mutants requirement
-because they are **mutation-equivalent** (the mutated code produces identical
-observable behaviour):
-
-### `framing.rs` — first `end > 0` guard in `next_line`
-
-```rust
-let end = raw.len();
-let end = if end > 0 && raw[end - 1] == b'\n' { ... };  // ← this guard
-```
-
-`read_until` only returns without `n == 0` when it has written at least one byte,
-so `raw.len() ≥ 1` and `end ≥ 1` are guaranteed at this point. Mutating `> 0` to
-`>= 0` leaves the condition always-true either way; there is no reachable input
-that distinguishes the two forms.
+While the link is down, `S2SCommand` values queued before `LinkDown` are
+drained continuously during backoff and right before `LinkUp`. When `cmd_rx`
+or `event_tx` closes, `run_connection` exits cleanly instead of reconnecting.
+The processing task discards in-memory IRC state on `LinkDown` and re-bursts
+on the next `LinkUp`.
 
 ---
 

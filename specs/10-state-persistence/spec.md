@@ -90,9 +90,10 @@ support integer keys). A `version` field allows future format migration.
 State is written periodically, not on every mutation. This keeps I/O off the
 hot path (message relay).
 
-- **Periodic save**: on the existing 60-second idle tick in `run_bridge`.
-- **Clean shutdown save**: on SIGTERM/SIGHUP before exit.
+- **Periodic save**: on the existing 60-second idle tick in `run_bridge` (the initial `t = 0` tick is consumed before entering the loop).
+- **Clean shutdown save**: on `SIGTERM` or `SIGINT` before exit (note: `SIGHUP` reloads config and does not shut down the process).
 - **Dirty flag**: only write if state has changed since the last save.
+- **Preserve unconsumed seeds**: every save merges live `PseudoclientManager` state (including `needs_reintroduce` users) with any entries still unconsumed in `seed_state`, so stopping before `GUILD_CREATE` or while offline users remain unconsumed never erases persisted data.
 
 ### Atomic writes
 
@@ -101,9 +102,9 @@ To prevent corruption on crash mid-write:
 1. Write to `<state_file>.tmp`.
 2. `fsync` the temp file.
 3. Rename `<state_file>.tmp` → `<state_file>`.
+4. Best-effort `fsync` the parent directory so the rename is durable across power loss.
 
-On Unix, `rename(2)` is atomic. This guarantees the state file is always
-either the old complete version or the new complete version.
+If step 1 or step 2 fails, remove `<state_file>.tmp` before returning the error. On Unix, `rename(2)` is atomic, so the state file is always either the old complete version or the new complete version.
 
 ### Worst-case data loss
 
@@ -118,25 +119,24 @@ On startup, persisted state is loaded into a **seed map** on `BridgeState`
 (`HashMap<u64, PersistedPseudoclient>`). This seed map is separate from
 `PseudoclientManager` — it holds only the persisted fields, not UIDs or nicks.
 
-When `apply_discord_event` processes `MemberSnapshot` and introduces each
-pseudoclient via `introduce_pseudoclient`, it checks the seed map:
+When `BridgeState` processes `MemberSnapshot`:
 
-- **Seed exists for this user**: apply persisted `channels`,
-  `last_active`, `channel_last_active`, and `went_offline_at` to the
-  newly-created `PseudoclientState`. Fresh `username`, `display_name`,
-  and `presence` from the snapshot take precedence.
-- **No seed**: introduce as normal (empty channels, current timestamp).
+- Online members and the bridge bot are introduced normally, then `apply_seeds` merges any matching seed entries.
+- Offline members are introduced **only** if their Discord user ID exists in `seed_state`. Unseeded offline members are not introduced.
+- When merging a seed into a pseudoclient, fresher live activity is preserved (`last_active = max(live, seed)`, per-channel `channel_last_active` keeps the max timestamp, and `went_offline_at` is not cleared to `None` if the user is currently offline).
+- IRC commands emitted by `apply_seeds` are gated on `LinkPhase::Ready`.
 
 The seed map is consumed entry-by-entry as users are introduced. Entries for
-users who left the guild since last run are never consumed and are silently
-discarded.
+users who left the guild or remain offline beyond `offline_timeout_secs` are
+pruned on the idle tick (only when `went_offline_at` is set or offline timeout
+has elapsed).
 
 ### Channel validation on restore
 
-Persisted channel memberships are filtered against the current bridge
-configuration. If a bridge entry was removed since last run, the channel is
-dropped from the restored membership list (no stale JOINs for channels the
-bridge no longer manages).
+Persisted channel memberships are filtered case-insensitively against the
+current bridge configuration (`into_seed_map`). If a bridge entry was removed
+since last run, the channel is dropped from the restored membership list (no
+stale JOINs for channels the bridge no longer manages).
 
 ### Bot user
 
@@ -153,13 +153,14 @@ the current session. No special handling is needed — the burst already walks
 
 ## Module placement
 
-State persistence logic lives in a new module `src/persist.rs`:
+State persistence logic lives in `src/persist.rs`:
 
-- `PersistedState` — top-level serializable struct (version + pseudoclients map)
+- `PersistedState` — top-level serializable struct (`version` + `pseudoclients` map)
 - `PersistedPseudoclient` — per-user serializable data
-- `load_state(path) -> Result<PersistedState>` — read and deserialize
-- `save_state(path, &BridgeState) -> Result<()>` — serialize and atomic write
-- `snapshot_from_pm(&PseudoclientManager) -> PersistedState` — extract persistable state
+- `load_state(path) -> Option<PersistedState>` — check `version` before v1 schema deserialization; return `None` on missing/invalid file
+- `save_state(path, &PersistedState) -> std::io::Result<()>` — serialize and atomic write with `.tmp` cleanup and parent-dir `fsync`
+- `snapshot_from_state(&PseudoclientManager, &HashMap<u64, PersistedPseudoclient>) -> PersistedState` — extract live pseudoclients merged with unconsumed seeds
+- `into_seed_map(PersistedState, &HashSet<String>) -> HashMap<u64, PersistedPseudoclient>` — filter restored channels case-insensitively against configured bridges
 
 The `run_bridge` loop calls `save_state` on the idle tick and on shutdown.
 `BridgeState::new` accepts an optional `PersistedState` to populate the seed
@@ -167,10 +168,12 @@ map.
 
 ## Error handling
 
-- **Load failure** (file missing, corrupt JSON, wrong version): log a warning
+- **Missing state file (`NotFound`)**: log at `INFO` and start with empty state.
+- **Load failure** (I/O error, corrupt JSON, unsupported version): log at `WARN`
   and start with empty state. Do not abort startup — the bridge can always
   start fresh.
-- **Save failure** (permission denied, disk full): log a warning per attempt.
+- **Save failure** (permission denied, disk full): log at `WARN` per attempt.
   Do not crash — the bridge continues operating with in-memory state.
-- **Version mismatch**: if the `version` field is not `1`, log a warning and
-  ignore the file. Future versions can add migration logic.
+- **Version check**: `load_state` parses the `version` field first (before
+  deserializing the v1 `pseudoclients` schema). If `version != 1`, log at
+  `WARN` and ignore the file.

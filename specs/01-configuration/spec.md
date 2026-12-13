@@ -2,7 +2,7 @@
 
 ## Format
 
-Configuration is a single TOML file, passed to `disirc` via `--config <path>` (default: `config.toml` in the working directory).
+Configuration is a single TOML file, passed to `disirc` via `--config <path>` or `--config=<path>` (default: `config.toml` in the working directory).
 
 ## Example
 
@@ -60,23 +60,34 @@ irc_channel        = "#dev"
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `irc.port` | `6900` | Port to connect to on the uplink |
+| `irc.port` | `6900` | Port to connect to on the uplink (`1..=65535`) |
 | `irc.tls` | `true` | Use TLS for the server link |
 | `irc.description` | `"Discord bridge"` | Server description shown in `/links` and `/map` |
+| `irc.connect_timeout` | `15` | Timeout in seconds for TCP connect, TLS handshake, and S2S handshake (`>= 1`) |
 | `pseudoclients.ident` | `"discord"` | Ident (username) field for all pseudoclients |
+| `pseudoclients.reintroduce_on_kill` | `false` | Automatically re-introduce a pseudoclient after an IRC `/kill` (with a 60 s cooldown) |
+| `pseudoclients.dm_bridging` | `true` | Bridge IRC `/msg` to Discord DMs and Discord DMs to IRC `PRIVMSG` |
+| `pseudoclients.channel_idle_timeout_secs` | `1209600` | Idle seconds before a pseudoclient parts a channel (`14` days; `0` disables idle PART) |
+| `pseudoclients.offline_timeout_secs` | `2592000` | Idle seconds after going offline before a pseudoclient quits IRC (`30` days; `0` disables offline QUIT) |
+| `pseudoclients.state_file` | _(none)_ | Path to the JSON state file for persisting pseudoclient activity across restarts |
 | `formatting.irc_nick_colon_mention` | `true` | Convert leading `nick: ` in IRC messages to Discord `<@id>` mentions |
-| `bridge[].webhook_url` | _(none)_ | Discord webhook URL for this channel. When set, IRC messages are delivered via webhook so each IRC user appears with their own nick and avatar. Falls back to plain `channel.send()` if absent or on failure. |
+| `bridge[].webhook_url` | _(none)_ | Discord webhook URL for this channel. When set, IRC messages use the webhook so each IRC user appears with their own nick. Falls back to plain `channel.send()` if absent or on failure. |
 
 ## Validation rules
 
+- `discord.token` must be non-empty and must not contain CR, LF, or NUL.
+- `irc.port` must be non-zero (`1..=65535`).
+- `irc.connect_timeout` must be non-zero (`>= 1`).
 - `irc.sid` must match `[0-9][A-Z0-9]{2}`.
-- `irc.link_name` must be a valid IRC server name (hostname format).
-- `bridge[].discord_channel_id` must be the decimal form of a 64-bit unsigned integer (a Discord snowflake), with no leading zeros, so that each ID has exactly one spelling.
+- `irc.link_name` must be a valid IRC server name (hostname format, at most 253 bytes total, each dot-separated label at most 63 bytes).
+- `bridge[].discord_channel_id` must be the canonical decimal form of a non-zero 64-bit unsigned integer (a Discord snowflake), with no leading zeros (`"0"` is rejected).
 - `bridge[].irc_channel` must be a legal IRC channel name (RFC 2812 §1.3 and §2.3.1). It starts with `#`, has at least one byte after the `#`, and is at most 50 bytes. It contains no space, comma, colon, NUL, BEL, CR, or LF; RFC 2812 excludes these from `chanstring`. Of these, space, comma, CR, LF, and NUL would also split an IRC line or a channel list.
-- `bridge[].webhook_url` if present must be a valid HTTPS URL with host `discord.com` or `discordapp.com`.
+- `bridge[].webhook_url`, if present, must be a valid HTTPS URL with host `discord.com`, `discordapp.com`, `canary.discord.com`, `ptb.discord.com`, `canary.discordapp.com`, or `ptb.discordapp.com`, and path `/api/webhooks/<id>/<token>` where `<id>` is a canonical non-zero `u64` and `<token>` is non-empty, with no extra path segments, query string, fragment, whitespace, or control characters. Validation errors redact the webhook token.
+- `pseudoclients.state_file`, if present, must be a non-empty file path with a valid filename (not `"/"`, `"."`, or containing NUL).
 - At least one `[[bridge]]` entry must be present.
 - Duplicate `discord_channel_id` or `irc_channel` values across bridge entries are an error. IRC channel names are compared case-insensitively, in the same way as the bridge's routing table matches them (Unicode lowercase).
 - `irc.description` and `irc.link_password` must not contain CR, LF, or NUL. They are sent as IRC parameters in the handshake.
+- `Debug` implementations for config types redact `discord.token`, `irc.link_password`, and `bridge[].webhook_url`.
 
 ## Error behaviour
 
@@ -84,7 +95,7 @@ On startup, `disirc` validates the config fully and exits with a descriptive err
 
 ## Runtime config reload
 
-`disirc` supports reloading a subset of the config without restarting, triggered by `SIGHUP` (Unix). On Windows, `SIGHUP` is not available; reload is not supported on that platform in v1.
+`disirc` supports Unix signals (`SIGHUP` for reload, `SIGTERM` and `SIGINT` for shutdown). Reloading changes a subset of the config without restarting.
 
 ### Reloadable fields
 
@@ -92,18 +103,19 @@ Only `[[bridge]]` entries and their `webhook_url` values may change at runtime:
 
 | Change | Action |
 |--------|--------|
-| New `[[bridge]]` entry added | Fetch Discord members for the new channel, SJOIN existing pseudoclients to the new IRC channel, introduce any new pseudoclients, begin relaying |
-| `[[bridge]]` entry removed | Pseudoclients only in that channel receive `QUIT`; pseudoclients in other bridged channels `PART` the removed IRC channel; stop relaying |
+| New `[[bridge]]` entry added | Snapshot Discord members from cache for the new channel, introduce any new online pseudoclients, SJOIN the bridge bot to the new IRC channel, begin relaying |
+| `[[bridge]]` entry removed | Pseudoclients in that channel `PART` the removed IRC channel (they stay registered on IRC until offline timeout); stop relaying |
 | `bridge[].webhook_url` changed | Update in memory; no IRC action required |
-| `bridge[].irc_channel` changed for the same `discord_channel_id` | Keep relaying the Discord channel. Fetch Discord members, and SJOIN pseudoclients to the new IRC channel, as for an added entry. Treat the old IRC channel as removed. |
+| `bridge[].irc_channel` changed for the same `discord_channel_id` | Keep relaying the Discord channel. Treat the new IRC channel as added and the old IRC channel as removed. |
 
 ### Non-reloadable fields
 
-All other fields require a full restart. Changing them at runtime is ignored with a `WARN` log:
+All other fields require a full restart. Changing them at runtime is ignored (the running values are kept) with a `WARN` log:
 
 - `discord.token`
-- All `[irc]` fields (uplink, port, tls, link_name, link_password, sid, description)
-- All `[pseudoclients]` fields (ident)
+- All `[irc]` fields (`uplink`, `port`, `tls`, `link_name`, `link_password`, `sid`, `description`, `connect_timeout`)
+- All `[pseudoclients]` fields (`ident`, `reintroduce_on_kill`, `dm_bridging`, `channel_idle_timeout_secs`, `offline_timeout_secs`, `state_file`)
+- All `[formatting]` fields (`irc_nick_colon_mention`)
 
 ### Reload procedure
 

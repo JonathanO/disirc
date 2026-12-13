@@ -17,16 +17,11 @@
 
 - No support for non-UnrealIRCd daemons in the initial version (TS6, InspIRCd, etc.).
 - No web UI or dashboard.
-- No relaying of voice, attachments, or reactions in the initial version.
+- No relaying of voice or reactions in the initial version.
 - No multi-network IRC support (one uplink per instance).
 - No multi-guild Discord support (one bot token per instance).
-- No DM bridging in the initial version (see below).
 
-## Deferred (future versions)
-
-**DM bridging**: IRC users can `/msg` a Discord user's pseudoclient; disirc forwards it as a Discord DM from the bot, and vice versa. The architecture deliberately does not preclude this:
-- The message routing layer handles `PRIVMSG` to both channel and UID targets — non-channel targets are dropped in v1 but not discarded at the parsing level.
-- Discord `MESSAGE_CREATE` events for DMs are not discarded at the framework level — they are filtered but the filter is intentionally a single, removable check.
+Attachment URLs are appended to relayed text (see `specs/04-message-bridging/spec.md`). Direct message bridging between IRC `/msg` and Discord DMs is supported (see `specs/09-dm-bridging/spec.md`).
 
 ## Architecture
 
@@ -78,9 +73,9 @@ Discord gateway — communicate with it exclusively through
 │  Discord gateway │ ──────────────────────►   │         routing state           │
 │  task            │                           └───────────────┬─────────────────┘
 └──────────────────┘                                           │
-                                         S2SCommand (outbound) │  REST calls
+                                         S2SCommand (outbound) │  DiscordCommand
                                                                ▼
-                                                 IRC writer task / reqwest
+                                                 IRC writer / serenity HTTP
                                                  (translate + serialise)
 ```
 
@@ -127,37 +122,38 @@ impact; the response must match that scope.
 
 ### Per-message failures — log and continue
 
-A single bad message must never affect other messages or connections. The
-daemon drops the message, logs at `WARN`, and continues.
+A single bad message must not affect other messages or connections. The
+daemon drops the message, logs the failure, and continues.
 
 | Situation | Response |
 |-----------|----------|
-| `SerializeError` building an outgoing IRC message | Drop message, log `WARN` |
+| `SerializeError` on an outgoing chat `PRIVMSG` or `NOTICE` (`SendMessage`) | Drop message, log `ERROR` |
 | `ParseError` on an incoming IRC line | Skip line, log `WARN` |
 | Discord API error on a single send (4xx, rate limit) | Drop message, log `WARN` |
 
 ### Per-link failures — reconnect, do not exit
 
-When a connection is lost the daemon tears it down, discards all associated
-in-memory state, and reconnects with exponential backoff. The other link
-continues operating normally during reconnection.
+When a connection fails, the daemon closes it, clears in-memory IRC state,
+and reconnects with exponential backoff. The other link continues to operate
+during reconnection.
 
 | Situation | Response |
 |-----------|----------|
-| IRC socket error | Reconnect IRC link (see `specs/02-irc-connection/spec.md`) |
+| IRC socket error or connect/handshake timeout | Reconnect IRC link (see `specs/02-irc-connection/spec.md`) |
 | IRC ping timeout | Reconnect IRC link |
-| `ERROR` from UnrealIRCd after a successful handshake | Reconnect IRC link |
+| `ERROR` from UnrealIRCd (during handshake or after) or bad uplink `PASS` | Log `ERROR`, reconnect IRC link with exponential backoff |
+| `SerializeError` on an outgoing state-changing IRC control command (`UID`, `SJOIN`, `PART`, `QUIT`, `NICK`, `AWAY`, `EOS`) | Log `ERROR`, tear down and reconnect IRC link |
 | Discord gateway disconnect | Reconnect Discord gateway |
 
 ### Fatal failures — exit the process
 
-Some failures indicate misconfiguration or an unrecoverable environment
-problem. Retrying will not help; the operator must intervene.
+Some failures indicate an unrecoverable startup or runtime error. The process
+logs at `ERROR` and exits with a non-zero exit code.
 
 | Situation | Response |
 |-----------|----------|
-| `ERROR` from UnrealIRCd **during** the handshake | Log `ERROR`, exit |
-| Config file unreadable or invalid at startup | Log `ERROR`, exit |
+| Config file unreadable or invalid at startup | Log `ERROR`, exit non-zero |
+| Fatal Discord client startup or runtime error | Log `ERROR`, exit non-zero |
 
 ### Panics
 

@@ -237,7 +237,7 @@ dependencies = [
  "log",
  "num",
  "pin-project-lite",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustls 0.23.46",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -660,7 +660,7 @@ dependencies = [
  "chrono",
  "hegeltest",
  "mutants",
- "rand 0.10.4",
+ "rand 0.10.5",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
@@ -780,7 +780,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee93edf3c501f0035bbeffeccfed0b79e14c311f12195ec0e661e114a0f60da4"
 dependencies = [
  "portable-atomic",
- "rand 0.10.4",
+ "rand 0.10.5",
  "web-time",
 ]
 
@@ -1012,7 +1012,7 @@ dependencies = [
  "libm",
  "miniz_oxide 0.8.9",
  "once_cell",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rustc-hash",
  "rustix",
  "toml",
@@ -1977,7 +1977,7 @@ dependencies = [
  "bytes",
  "getrandom 0.4.3",
  "lru-slab",
- "rand 0.10.4",
+ "rand 0.10.5",
  "rand_pcg",
  "ring",
  "rustc-hash",
@@ -2032,9 +2032,9 @@ dependencies = [
 
 [[package]]
 name = "rand"
-version = "0.10.4"
+version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f6fa277c67e6ea590466f04c3fe82cb509f0864fe470643e5570de9514a9b11"
+checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
  "getrandom 0.4.3",

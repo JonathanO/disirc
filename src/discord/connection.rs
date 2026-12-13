@@ -52,18 +52,18 @@ const INTENTS: GatewayIntents = GatewayIntents::GUILDS
 ///
 /// Spawns a separate task to drain `cmd_rx` and send outgoing messages.
 // mutants::skip — defensive only: this function returns `!`, so cargo-mutants
-// cannot synthesise a return value and currently generates no mutants for it
-// (the `INTENTS` const above is outside the function and has its own
-// test).  The attribute is retained so that if the signature ever stops being
-// `-> !`, the resulting body-replacement mutant does not appear as a surprise
-// MISSED — exercising this function needs a live Gateway and bot token.
-#[mutants::skip]
+/// Run the Discord gateway client and outgoing command processor concurrently.
+///
+/// Returns `Ok(())` when `cmd_rx` closes (graceful shutdown), or `Err` on a
+/// fatal Discord client error. Both the gateway and command tasks stop together
+/// so `event_tx` is never leaked by a detached task.
+#[mutants::skip] // Requires live Discord Gateway and bot token to exercise.
 pub async fn run_discord(
     config: &DiscordConfig,
     bridges: &[BridgeEntry],
     event_tx: mpsc::Sender<DiscordEvent>,
     cmd_rx: mpsc::Receiver<DiscordCommand>,
-) -> ! {
+) -> anyhow::Result<()> {
     let self_filter: Arc<RwLock<HashSet<u64>>> =
         Arc::new(RwLock::new(webhook_ids_from_bridges(bridges)));
     let channel_ids: ChannelIdSet = Arc::new(RwLock::new(bridged_channel_ids(bridges)));
@@ -74,37 +74,29 @@ pub async fn run_discord(
         bridged_channel_ids: Arc::clone(&channel_ids),
     };
 
-    let mut client = match Client::builder(&config.token, INTENTS)
+    let mut client = Client::builder(&config.token, INTENTS)
         .event_handler(handler)
         .await
-    {
-        Ok(c) => c,
-        Err(e) => {
-            error!(error = %e, "Failed to create Discord client");
-            panic!("Failed to create Discord client: {e}");
+        .inspect_err(|e| error!(error = %e, "Failed to create Discord client"))?;
+
+    let http = client.http.clone();
+    let cache = client.cache.clone();
+    let shard_manager = client.shard_manager.clone();
+
+    let cmd_fut = process_discord_commands(http, cache, cmd_rx, event_tx, self_filter, channel_ids);
+
+    tokio::select! {
+        res = client.start() => {
+            if let Err(ref e) = res {
+                error!(error = %e, "Discord client fatal error");
+            }
+            res.map_err(anyhow::Error::from)
         }
-    };
-
-    // Spawn the outgoing command + reload processor before starting the Gateway
-    // loop.  client.http and client.cache are both available immediately after
-    // Client::builder; the cache is already populated by the time any
-    // ReloadBridges command can arrive.
-    tokio::spawn(process_discord_commands(
-        client.http.clone(),
-        client.cache.clone(),
-        cmd_rx,
-        event_tx,
-        self_filter,
-        channel_ids,
-    ));
-
-    if let Err(e) = client.start().await {
-        error!(error = %e, "Discord client fatal error");
+        () = cmd_fut => {
+            shard_manager.shutdown_all().await;
+            Ok(())
+        }
     }
-    // This function returns `-> !`. Serenity's client.start() only returns on
-    // a fatal error that cannot be retried. Panicking here is intentional —
-    // the tokio runtime will propagate the panic to the join handle in main.
-    panic!("Discord client terminated unexpectedly");
 }
 
 #[cfg(test)]

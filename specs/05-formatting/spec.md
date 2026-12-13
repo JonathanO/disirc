@@ -15,23 +15,23 @@ Because the Discord user is represented as an IRC pseudoclient, no sender prefix
 | Custom emoji `<:name:id>` | Reduce to `:name:` |
 | Animated emoji `<a:name:id>` | Reduce to `:name:` |
 | Backslash escape `\*`, `\_`, etc. | Remove the backslash; pass the escaped character through literally (do not treat it as a formatting marker) |
-| Inline code `` `code` `` | Pass through unchanged; no formatting is applied inside inline code spans |
-| Code block ` ```lang\ncode\n``` ` | First line sent as-is; remaining lines sent as continuation `PRIVMSG` lines prefixed with `\x02>\x02 `. No formatting is applied inside code blocks |
+| Inline code `` `code` `` or `` ``code`` `` | Wrap in IRC monospace (`\x11code\x11`); no markdown or mention conversion applies inside inline code |
+| Code block ` ```lang\ncode\n``` ` or single-line ` ```code``` ` | First line sent as-is; remaining lines sent as continuation `PRIVMSG` lines prefixed with `\x02>\x02 `. No markdown or mention conversion applies inside code blocks |
 | Bold `**text**` | Convert to IRC bold: `\x02text\x02` |
 | Italic `*text*` | Convert to IRC italic: `\x1dtext\x1d` |
-| Italic `_text_` | Convert to IRC italic **only** when the underscores are at a word boundary (i.e. preceded/followed by whitespace or start/end of string). Intraword underscores (e.g. `some_variable_name`) are left unchanged. This matches Discord's actual rendering behaviour |
+| Italic `_text_` | Convert to IRC italic **only** when the underscores are at a word boundary (or adjacent to another formatting delimiter such as `**_text_**`). Intraword underscores (e.g. `some_variable_name`) are left unchanged |
 | Underline `__text__` | Convert to IRC underline: `\x1ftext\x1f` |
 | Strikethrough `~~text~~` | Pass through unchanged, including markers (no IRC equivalent; preserving markers conveys intent) |
-| Newlines (`\n`, `\r\n`, `\r`) | Normalise to `\n`, then split; each non-empty line is a separate `PRIVMSG` (max 5 lines; truncate remainder with `[+N more lines]`) |
-| NUL (`\0`) | Removed. IRC lines cannot carry NUL, and the serializer rejects it, so the whole message would otherwise be lost. |
+| Newlines (`\n`, `\r\n`, `\r`) | Normalise to `\n`, then split; each non-empty line is a separate `PRIVMSG` (max 5 content lines; when more lines exist, append a 6th summary line `[+N more lines]`) |
+| NUL (`\0`) and CTCP SOH (`\x01`) | Removed. IRC lines cannot carry NUL, and raw `\x01` would inject CTCP commands on IRC. |
 
 ### Processing order (Discord → IRC)
 
-Transformations must be applied in a specific order to match Discord's own parsing priority:
+Transformations apply in this order so code spans and resolved names are never corrupted:
 
-1. **Backslash escapes** — strip `\` before markdown characters to prevent them from triggering formatting.
-2. **Code blocks** (` ``` `) and **inline code** (`` ` ``) — extract and protect; no formatting applies inside code spans.
-3. **Mentions and emoji** — resolve `<@id>`, `<#id>`, `<@&id>`, `<:name:id>`, `<a:name:id>`.
+1. **Code blocks** (` ``` `) and **inline code** (`` ` `` / `` `` ``) — split first and protect verbatim; no escaping, mention resolution, or markdown runs inside code spans.
+2. **Backslash escapes** (outside code) — strip `\` before ASCII punctuation and mark the escaped character literal so it cannot trigger markdown or mentions.
+3. **Mentions and emoji** (outside code) — validate snowflakes and resolve `<@id>`, `<@!id>`, `<#id>`, `<@&id>`, `<:name:id>`, `<a:name:id>`. Mark resolved output literal so display names containing `*` or `_` are never re-parsed as markdown. Invalid spans such as `<#include>` stay unchanged.
 4. **Underline** `__text__` — before single `_` to avoid consuming double underscores as two italic markers.
 5. **Bold** `**text**` — before single `*` for the same reason.
 6. **Italic** `*text*` and word-boundary `_text_`.
@@ -65,14 +65,14 @@ All raw IRC control characters must be stripped or converted before sending to D
 | IRC italic `\x1dtext\x1d` | Convert to `*text*` |
 | IRC underline `\x1ftext\x1f` | Convert to `__text__` |
 | IRC strikethrough `\x1etext\x1e` | Convert to `~~text~~` |
-| IRC reverse `\x16` | Strip (treat as italic for best-effort rendering) |
-| IRC color codes `\x03[N[,M]]` | Strip color codes and any trailing reset; keep text content |
-| IRC reset `\x0f` | Strip |
+| IRC reverse `\x16` | Convert to italic (`*text*`), tracked separately from `\x1d` so overlapping `\x16` and `\x1d` do not cancel each other |
+| IRC color codes `\x03[N[,M]]` | Strip color codes; only consume `,M` when at least one foreground digit preceded `,` and at least one background digit follows `,` |
+| IRC reset `\x0f` | Close all open styles and reset state |
 | Any remaining Unicode Cc (control) characters | Strip |
 
-Processing order: parse all formatting as a sequence of styled spans, then emit Discord markdown. This handles nested and overlapping styles correctly.
+Processing order: resolve IRC mentions (`nick: ` and `@nick`) first, then parse IRC formatting with a style stack and emit balanced Discord markdown.
 
-All IRC→Discord transformations assume the incoming text is valid UTF-8 (see [spec-02 §Character encoding](02-irc-connection.md#character-encoding) for how non-UTF-8 bytes are handled at the connection layer).
+All IRC→Discord transformations assume the incoming text is valid UTF-8 (see [spec-02 §Character encoding](../02-irc-connection/spec.md#character-encoding) for how non-UTF-8 bytes are handled at the connection layer).
 
 ### Mention conversion (IRC → Discord)
 
@@ -94,11 +94,11 @@ This applies to the **nick field only**, not to message body text.
 
 ### Length limit
 
-Discord's message limit is 2000 characters. If the formatted message body exceeds this, truncate at the last word boundary before 2000 characters and append `… [truncated]`.
+Discord's message limit is 2000 Unicode scalar values (characters). If the formatted message (including any `**[nick]** ` prefix and `@everyone`/`@here` ZWSP insertion) exceeds 2000 characters, truncate at the last UAX #29 standalone-space grapheme boundary that fits within `2000 - suffix.chars().count()`, then append `… [truncated]` so the final string never exceeds 2000 characters.
 
-## IRCv3: server-time
+## IRCv3: message timestamps (`PROTOCTL MTAGS`)
 
-When the uplink has negotiated `server-time`, outgoing `PRIVMSG` messages on the IRC side (Discord → IRC) include the original Discord message timestamp as a message tag:
+When the uplink negotiated `PROTOCTL MTAGS`, outgoing `PRIVMSG` messages on the IRC side (Discord → IRC) include the original Discord message timestamp as a message tag:
 
 ```
 @time=2024-01-15T12:34:56.789Z :<uid> PRIVMSG #channel :<text>

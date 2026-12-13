@@ -12,10 +12,10 @@ The project uses four testing layers, each catching a different class of bug:
 |-------|--------------|--------------|-------------|
 | **Unit** | Pure logic: formatting, routing, state management | None | None |
 | **HTTP integration** | Wire protocol (duplex), HTTP mechanics (wiremock) | None | None |
-| **Real-IRC e2e** | Full S2S handshake + message relay against real UnrealIRCd; Discord side mocked via wiremock | Docker | None |
-| **Full e2e** | Both sides live: real IRC + real Discord | Docker + Discord test guild | Bot token, guild/channel IDs |
+| **Real-IRC e2e** | Full S2S handshake + message relay against real UnrealIRCd; Discord side mocked via `mpsc` channels | Docker | None |
+| **Full e2e** | Both sides live: real IRC + real Discord | Docker + Discord test guild | Two bot tokens + guild/channel vars |
 
-## Layer 3: Real-IRC e2e (Option C)
+## Layer 3: Real-IRC e2e
 
 ### Architecture
 
@@ -31,10 +31,10 @@ The project uses four testing layers, each catching a different class of bug:
                  │   Bridge   │
                  │  SID=002   │
                  └──────┬─────┘
-                        │ mpsc / wiremock
+                        │ mpsc (DiscordEvent / DiscordCommand)
                  ┌──────┴─────┐
                  │  Test code  │
-                 │ (wiremock + │
+                 │  (mpsc +    │
                  │  IRC client)│
                  └────────────┘
 ```
@@ -42,34 +42,34 @@ The project uses four testing layers, each catching a different class of bug:
 ### Components
 
 **UnrealIRCd in Docker:**
-- Image: `ircd/unrealircd` (or custom Dockerfile).
-- Minimal config: SID 001, S2S link block for `bridge.test.net` (SID 002, password `testpassword`, plain TCP port 6900), client listener on port 6667.
-- Startup detection: TCP connect retry with 100ms poll, 10-second timeout.
+- Image: pre-built `ghcr.io/jonathano/disirc-unrealircd-test:latest`, started via `testcontainers`.
+- Config: `tests/fixtures/unrealircd.conf` embedded at compile time and copied into the container with `with_copy_to` (SID `001`, S2S link block for `bridge.test.net` with SID `002`, password `testpassword`, plain TCP port `6900`, client listener on port `6667`).
+- Startup detection: `WaitFor::message_on_stderr("UnrealIRCd started.")`.
 
-**Test IRC client:**
-- Raw tokio TCP (~60 lines). Connect to port 6667, send `NICK`/`USER`, `JOIN` the bridged channel, read/send `PRIVMSG`.
-- No new dependency — tokio is already available.
+**Test IRC client (`tests/helpers/irc_client.rs`):**
+- Raw tokio TCP client using a cancel-safe `fill_buf()` / `consume()` line reader. Connects to port `6667`, sends `NICK`/`USER`, `JOIN`, `LINKS`, `WHOIS`, `NAMES`, and `PRIVMSG`.
 
-**Discord mock (wiremock):**
-- Reuses the wiremock proxy pattern from the HTTP integration tests.
-- Mocks webhook GET/POST endpoints for IRC→Discord verification.
-- For Discord→IRC: injects `DiscordEvent::MessageReceived` directly into the bridge's mpsc channel (no Discord API involvement).
+**Discord mock (`mpsc` channels):**
+- Injects `DiscordEvent` values directly into `run_bridge` and asserts on emitted `DiscordCommand` values.
 
-### Test cases
+### Test cases (`tests/e2e_irc.rs`)
 
-1. **Bridge connects and completes S2S handshake** — verify the bridge's pseudoclients appear on the IRC server (test IRC client sees JOINs or NAMES).
-2. **Discord→IRC message relay** — inject `DiscordEvent::MessageReceived`, test IRC client reads the corresponding PRIVMSG.
-3. **IRC→Discord message relay** — test IRC client sends PRIVMSG, wiremock verifies the bridge POSTs to the webhook endpoint.
-4. **Pseudoclient appears for Discord user** — inject a `MemberSnapshot` event with an online user, verify the nick appears on IRC (WHO or JOIN observed).
-5. **Bridge reconnects after IRC link loss** — kill and restart the Docker container (or drop the S2S link), verify the bridge re-establishes and re-bursts pseudoclients.
+1. **S2S link handshake** — bridge connects and appears in `LINKS` (numeric `364`).
+2. **Discord→IRC message relay** — inject `DiscordEvent::MessageReceived`, verify IRC client sees `PRIVMSG`.
+3. **IRC→Discord message relay** — IRC client sends `PRIVMSG`, verify `DiscordCommand::SendMessage`.
+4. **Pre-link `MemberSnapshot` burst** — inject `MemberSnapshot` before `LinkUp`, verify pseudoclient appears via `WHOIS` (`311`) before any message is sent.
+5. **Post-link `MemberSnapshot` introduction** — verify pseudoclient appears via `WHOIS` (`311`).
+6. **Mention resolution** — Discord→IRC (`<@id>`, `<#id>`, `<@&id>`) and IRC→Discord (`@nick`).
+7. **`KILL` and automatic reintroduction** — oper `KILL`s pseudoclient with `reintroduce_on_kill = true`, verify reintroduction via `WHOIS` (`311`) before sending a message.
+8. **DM bridging** — IRC `/msg` → `SendDm`, Discord DM with `nick:` → IRC `PRIVMSG`, and unresolvable DM → help `SendBotDm`.
 
 ### CI
 
 - Tests marked `#[ignore]` by default.
-- Separate GitHub Actions job with `services` block for Docker.
+- Separate GitHub Actions workflow (`e2e-irc.yml`) on a Docker-capable runner.
 - No secrets required.
 
-## Layer 4: Full e2e (Option A)
+## Layer 4: Full e2e
 
 ### Architecture
 
@@ -84,71 +84,69 @@ The project uses four testing layers, each catching a different class of bug:
                  │   Bridge   │──── Gateway ─│   Discord    │
                  │  SID=002   │              │   (real)     │
                  └────────────┘              └──────────────┘
-                       ▲                           ▲
-                       │ TCP                       │ REST
-                 ┌─────┴────────────────────┬──────┴───┐
-                 │        Test code                     │
-                 │  TestIrcClient + DiscordTestClient   │
+                        ▲                           ▲
+                        │ TCP (6667)                │ REST
+                 ┌──────┴───────────────────┬───────┴──┐
+                 │        Test code                    │
+                 │  TestIrcClient + DiscordTestClient  │
                  └─────────────────────────────────────┘
 ```
 
 ### Setup (one-time manual)
 
-1. Create a Discord Application + Bot in the Developer Portal.
-2. Enable Message Content privileged intent.
-3. Create a test guild, invite both the bridge bot and the test harness bot.
-4. Create a bridged channel with a webhook URL.
-5. Store as GitHub Actions secrets:
+1. Create two Discord Applications + Bots (bridge bot and test harness bot) in the Developer Portal.
+2. Enable all three privileged intents on the bridge bot: `GUILD_MEMBERS`, `GUILD_PRESENCES`, and `MESSAGE_CONTENT`.
+3. Create a test guild, invite both bots, and create two bridged channels (one webhook-enabled, one plain).
+4. Store as GitHub Environment secrets/variables (8 variables total):
+   - `DISCORD_BRIDGE_BOT_TOKEN`
    - `DISCORD_TEST_BOT_TOKEN`
-   - `DISCORD_TEST_CHANNEL_ID`
    - `DISCORD_TEST_GUILD_ID`
+   - `DISCORD_TEST_CHANNEL_ID`
+   - `DISCORD_TEST_IRC_CHANNEL`
    - `DISCORD_TEST_WEBHOOK_URL`
+   - `DISCORD_TEST_PLAIN_CHANNEL_ID`
+   - `DISCORD_TEST_PLAIN_IRC_CHANNEL`
 
-### Test harness — Discord side
+### Test harness — Discord side (`tests/helpers/discord_client.rs`)
 
-Raw `reqwest` REST API calls (no serenity, no Gateway):
+Raw `reqwest` REST API calls (no serenity, no Gateway), with a 15-second HTTP timeout and default `Authorization: Bot <token>` header:
 
 ```rust
-struct DiscordTestClient {
+pub struct DiscordTestClient {
     http: reqwest::Client,
-    token: String,
     channel_id: u64,
 }
 ```
 
 - **Send:** `POST /api/v10/channels/{id}/messages`
 - **Verify:** `GET /api/v10/channels/{id}/messages?limit=10&after={snowflake}`, poll every 500ms, 10-second timeout.
-- Rate limits are generous (5 msg/5s/channel).
+- Non-2xx responses fail immediately instead of being ignored.
 
-### Test cases
+### Test cases (`tests/e2e_discord.rs`)
 
-1. **Discord→IRC** — Test bot sends message in bridged channel, test IRC client verifies PRIVMSG arrives on IRC.
-2. **IRC→Discord** — Test IRC client sends PRIVMSG, test bot polls channel messages and verifies the webhook-delivered message appears.
-3. **Formatting preserved** — Bold/italic/code in Discord message appears as IRC control codes on IRC side (and vice versa).
-4. **Nick appears correctly** — Discord user's display name is the pseudoclient nick on IRC; IRC user's nick appears as the webhook username on Discord.
+A single `e2e_discord_suite` shares one UnrealIRCd container and one Discord Gateway session across all blocks:
+
+1. **Discord→IRC and IRC→Discord (webhook channel)** — verifies webhook delivery (`bot = true`), ping-fixed webhook username (`t\u{200B}estbot`), and unprefixed content.
+2. **Discord→IRC and IRC→Discord (plain channel)** — verifies `**[nick]** ` prefix with ZWSP ping-fix and no duplicate prefix.
+3. **Formatting preserved** — verifies Discord bold, italic, and inline code arrive as `\x02`, `\x1d`, and `\x11` on IRC.
+4. **Bidirectional mention resolution** — verifies Discord `<@id>` → IRC `@name` and IRC `@nick` → Discord `<@id>`.
 
 ### CI
 
-- Tests `#[ignore]` by default.
-- Separate GitHub Actions job, only runs when secrets are present.
-- Sequential execution in a single channel.
-- Generous timeouts (5-10s per assertion) to absorb Discord API latency.
-
-## Implementation order
-
-1. Real-IRC e2e (Layer 3) first — highest value, no credentials, catches S2S protocol bugs.
-2. Full e2e (Layer 4) second — adds Discord path confidence, requires manual setup.
+- Tests marked `#[ignore]` by default.
+- Separate GitHub Actions workflow (`e2e-discord.yml`), triggered manually via `workflow_dispatch` behind a protected GitHub Environment.
+- Sequential execution in a single test function to avoid Gateway throttling.
 
 ## Decisions
 
 | Decision | Choice | Rationale |
 |----------|--------|-----------|
-| IRC server for tests | Docker UnrealIRCd | Real protocol, fast startup, no mock maintenance |
-| Discord mock for Layer 3 | wiremock (existing) | Already proven in HTTP integration tests |
-| Discord harness for Layer 4 | Raw reqwest REST API | Lighter than serenity; no Gateway needed for send+poll |
-| Test IRC client | Raw tokio TCP | No new deps; full control over timing |
-| Message verification (Discord) | REST polling (GET messages) | Simpler than Gateway listener; sufficient for tests |
-| CI strategy | `#[ignore]` + separate jobs | Layer 3 always runs (Docker only); Layer 4 when secrets available |
+| IRC server for tests | Docker UnrealIRCd (`testcontainers`) | Real protocol, fast startup, no mock maintenance |
+| Discord mock for Layer 3 | `mpsc` channels | Direct control over `DiscordEvent` / `DiscordCommand` without HTTP boilerplate |
+| Discord harness for Layer 4 | Raw `reqwest` REST API | Lighter than serenity; no Gateway needed for send+poll |
+| Test IRC client | Raw tokio TCP (cancel-safe) | No new deps; full control over timing and numerics |
+| Message verification (Discord) | REST polling (`GET` messages with `after=`) | Simpler than Gateway listener; sufficient for tests |
+| CI strategy | `#[ignore]` + separate workflows | Layer 3 runs automatically (Docker only); Layer 4 runs via `workflow_dispatch` |
 
 ## References
 

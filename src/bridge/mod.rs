@@ -73,7 +73,7 @@ fn maybe_save_state(bridge: &mut BridgeState) {
     let Some(ref path_str) = bridge.config.pseudoclients.state_file else {
         return;
     };
-    let snapshot = crate::persist::snapshot_from_pm(&bridge.pm);
+    let snapshot = crate::persist::snapshot_from_state(&bridge.pm, &bridge.seed_state);
     let path = std::path::Path::new(path_str);
     if let Err(e) = crate::persist::save_state(path, &snapshot) {
         tracing::warn!(path = %path.display(), error = %e, "Failed to save state");
@@ -94,10 +94,10 @@ fn unix_now() -> u64 {
 /// Main bridge processing loop.
 ///
 /// Thin async dispatcher that receives events from IRC and Discord, delegates
-/// to [`BridgeState`] for processing, and forwards the resulting commands.
+/// to [`BridgeState`] for processing, and forwards the resulting commands using
+/// cancel-safe bounded-channel `reserve()` queues so neither side can deadlock.
 ///
-/// Runs until both event channels close (which happens when the connection
-/// tasks exit).
+/// Runs until either event channel closes or a `ControlEvent::Shutdown` arrives.
 pub async fn run_bridge(
     config: &Config,
     config_path: &std::path::Path,
@@ -107,40 +107,64 @@ pub async fn run_bridge(
     discord_cmd_tx: mpsc::Sender<DiscordCommand>,
     mut control_rx: mpsc::Receiver<ControlEvent>,
 ) {
+    use std::collections::VecDeque;
+
     let seed_state = load_seed_state(config);
     let mut bridge = BridgeState::new(config, seed_state);
     let mut control_alive = true;
     let mut idle_tick = tokio::time::interval(std::time::Duration::from_mins(1));
+    idle_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate t = 0 tick so seeds are not pruned before Discord
+    // delivers the initial MemberSnapshot.
+    idle_tick.tick().await;
+
+    let mut pending_irc: VecDeque<S2SCommand> = VecDeque::new();
+    let mut pending_discord: VecDeque<DiscordCommand> = VecDeque::new();
 
     loop {
         tokio::select! {
+            permit = irc_cmd_tx.reserve(), if !pending_irc.is_empty() => {
+                if let Ok(permit) = permit {
+                    if let Some(cmd) = pending_irc.pop_front() {
+                        permit.send(cmd);
+                    }
+                } else {
+                    tracing::warn!("IRC command channel closed; dropping pending commands");
+                    pending_irc.clear();
+                }
+            }
+
+            permit = discord_cmd_tx.reserve(), if !pending_discord.is_empty() => {
+                if let Ok(permit) = permit {
+                    if let Some(cmd) = pending_discord.pop_front() {
+                        permit.send(cmd);
+                    }
+                } else {
+                    tracing::warn!("Discord command channel closed; dropping pending commands");
+                    pending_discord.clear();
+                }
+            }
+
             maybe_event = irc_event_rx.recv() => {
                 let Some(event) = maybe_event else { break };
+                if matches!(event, S2SEvent::LinkDown { .. }) {
+                    pending_irc.clear();
+                }
                 let output = bridge.handle_irc_event(&event, unix_now());
-                for cmd in output.irc_commands {
-                    let _ = irc_cmd_tx.send(cmd).await;
-                }
-                for cmd in output.discord_commands {
-                    let _ = discord_cmd_tx.send(cmd).await;
-                }
+                pending_irc.extend(output.irc_commands);
+                pending_discord.extend(output.discord_commands);
             }
 
             maybe_event = discord_event_rx.recv() => {
                 let Some(event) = maybe_event else { break };
                 let output = bridge.handle_discord_event(&event, unix_now());
-                for cmd in output.irc_commands {
-                    let _ = irc_cmd_tx.send(cmd).await;
-                }
-                for cmd in output.discord_commands {
-                    let _ = discord_cmd_tx.send(cmd).await;
-                }
+                pending_irc.extend(output.irc_commands);
+                pending_discord.extend(output.discord_commands);
             }
 
             _ = idle_tick.tick() => {
                 let output = bridge.check_idle_timeouts(unix_now());
-                for cmd in output.irc_commands {
-                    let _ = irc_cmd_tx.send(cmd).await;
-                }
+                pending_irc.extend(output.irc_commands);
                 maybe_save_state(&mut bridge);
             }
 
@@ -149,13 +173,13 @@ pub async fn run_bridge(
                     Some(ControlEvent::Reload) => {
                         match crate::config::reload(config_path, &bridge.config) {
                             Ok((new_config, _diff)) => {
-                                if let Some(cmd) = bridge.reload_config(new_config) {
-                                    let _ = discord_cmd_tx.send(cmd).await;
-                                }
+                                let output = bridge.reload_config(new_config);
+                                pending_irc.extend(output.irc_commands);
+                                pending_discord.extend(output.discord_commands);
                                 tracing::info!("Config reloaded");
                             }
                             Err(e) => {
-                                tracing::warn!("Config reload failed: {e}");
+                                tracing::error!("Config reload failed: {e}");
                             }
                         }
                     }
@@ -166,7 +190,8 @@ pub async fn run_bridge(
         }
     }
 
-    // Final save on clean shutdown.
+    // Final save on clean shutdown (preserves both live PM state and any
+    // unconsumed seed_state entries).
     bridge.state_dirty = true;
     maybe_save_state(&mut bridge);
 }
@@ -474,6 +499,32 @@ mod tests {
         assert!(
             state_path.exists(),
             "clean shutdown must force a final state save"
+        );
+    }
+
+    #[test]
+    fn shutdown_before_snapshot_preserves_existing_seed_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("state.json");
+        std::fs::write(
+            &state_path,
+            r##"{"version":1,"pseudoclients":{"42":{"channels":["#general"],"last_active":1000,"channel_last_active":{"#general":1000},"went_offline_at":1000}}}"##,
+        )
+        .unwrap();
+        let config = config_with_state_file(Some(state_path.to_string_lossy().into_owned()));
+        let config_path = tmp.path().join("config.toml");
+
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            run_bridge_until_exit(&config, &config_path, |h| {
+                h.control_tx.try_send(ControlEvent::Shutdown).unwrap();
+            })
+            .await;
+        });
+
+        let reloaded = crate::persist::load_state(&state_path).unwrap();
+        assert!(
+            reloaded.pseudoclients.contains_key("42"),
+            "shutdown before MemberSnapshot must not wipe persisted seed state"
         );
     }
 

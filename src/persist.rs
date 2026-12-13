@@ -35,7 +35,7 @@ pub(crate) enum PersistError {
 const STATE_VERSION: u32 = 1;
 
 /// Top-level persisted state.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedState {
     pub(crate) version: u32,
     /// Map of Discord user ID (as string) → persisted pseudoclient data.
@@ -45,7 +45,7 @@ pub(crate) struct PersistedState {
 /// Per-user persisted data.
 ///
 /// Only fields that cannot be reconstructed from live Discord/IRC sources.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PersistedPseudoclient {
     pub(crate) channels: Vec<String>,
     pub(crate) last_active: u64,
@@ -55,27 +55,32 @@ pub(crate) struct PersistedPseudoclient {
     pub(crate) went_offline_at: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct VersionHeader {
+    version: u32,
+}
+
 // ---------------------------------------------------------------------------
 // Load / Save
 // ---------------------------------------------------------------------------
 
 /// Load persisted state from a JSON file.
 ///
-/// Returns `Ok(state)` on success, or an error if the file cannot be read,
-/// parsed, or has an unsupported version.  Callers should log the error and
-/// fall back to empty state rather than aborting startup.
+/// Checks `version` before deserializing the v1 payload so future schema
+/// versions surface as [`PersistError::UnsupportedVersion`] rather than a JSON
+/// schema error.
 pub(crate) fn load_state(path: &Path) -> Result<PersistedState, PersistError> {
     let contents = std::fs::read_to_string(path)?;
-    let state: PersistedState = serde_json::from_str(&contents)?;
-    if state.version != STATE_VERSION {
-        return Err(PersistError::UnsupportedVersion(state.version));
+    let header: VersionHeader = serde_json::from_str(&contents)?;
+    if header.version != STATE_VERSION {
+        return Err(PersistError::UnsupportedVersion(header.version));
     }
+    let state: PersistedState = serde_json::from_str(&contents)?;
     Ok(state)
 }
 
-/// Save state to a JSON file using atomic write (temp + fsync + rename).
-///
-/// Callers should log errors rather than aborting on failure.
+/// Save state to a JSON file using atomic write (temp + fsync + rename + parent
+/// dir fsync). Cleans up the temp file if writing or syncing fails.
 pub(crate) fn save_state(path: &Path, state: &PersistedState) -> Result<(), PersistError> {
     let json = serde_json::to_string_pretty(state)?;
 
@@ -89,25 +94,40 @@ pub(crate) fn save_state(path: &Path, state: &PersistedState) -> Result<(), Pers
     tmp_name.push(".tmp");
     let tmp_path = path.with_file_name(tmp_name);
 
-    let mut file = std::fs::File::create(&tmp_path)?;
-    file.write_all(json.as_bytes())?;
-    file.sync_all()?;
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PersistError::Io(e));
+    }
 
     std::fs::rename(&tmp_path, path)?;
+
+    // Best-effort parent directory fsync for crash durability of the rename.
+    if let Some(parent) = path.parent()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
     Ok(())
 }
 
-/// Extract persistable state from the current `PseudoclientManager`.
-pub(crate) fn snapshot_from_pm(pm: &PseudoclientManager) -> PersistedState {
-    let mut pseudoclients = HashMap::new();
+/// Extract persistable state from `pm`, preserving any unconsumed entries still
+/// in `seed_state` so early shutdowns or partial snapshots never wipe disk state.
+pub(crate) fn snapshot_from_state(
+    pm: &PseudoclientManager,
+    seed_state: &HashMap<u64, PersistedPseudoclient>,
+) -> PersistedState {
+    let mut pseudoclients: HashMap<String, PersistedPseudoclient> = seed_state
+        .iter()
+        .map(|(id, pc)| (id.to_string(), pc.clone()))
+        .collect();
 
     for state in pm.iter_states() {
-        // Skip pseudoclients pending reintroduction — they have no valid
-        // IRC presence and will be reintroduced fresh.
-        if state.needs_reintroduce {
-            continue;
-        }
-
         pseudoclients.insert(
             state.discord_user_id.to_string(),
             PersistedPseudoclient {
@@ -127,25 +147,48 @@ pub(crate) fn snapshot_from_pm(pm: &PseudoclientManager) -> PersistedState {
 
 /// Convert a `PersistedState` into a seed map keyed by Discord user ID.
 ///
-/// Entries for channels not in `valid_channels` are filtered out.
+/// Channel names are matched case-insensitively against `valid_channels` and
+/// normalized to the configured channel casing.
 pub(crate) fn into_seed_map(
     state: PersistedState,
     valid_channels: &[&str],
 ) -> HashMap<u64, PersistedPseudoclient> {
+    let canonical: HashMap<String, &str> = valid_channels
+        .iter()
+        .map(|&ch| (ch.to_lowercase(), ch))
+        .collect();
     let mut seed = HashMap::new();
 
-    for (id_str, mut pc) in state.pseudoclients {
+    for (id_str, pc) in state.pseudoclients {
         let Ok(discord_id) = id_str.parse::<u64>() else {
+            tracing::warn!(key = %id_str, "Ignoring non-numeric user ID in state file");
             continue;
         };
 
-        // Filter channels against current bridge config.
-        pc.channels
-            .retain(|ch| valid_channels.contains(&ch.as_str()));
-        pc.channel_last_active
-            .retain(|ch, _| valid_channels.contains(&ch.as_str()));
+        let channels: Vec<String> = pc
+            .channels
+            .into_iter()
+            .filter_map(|ch| canonical.get(&ch.to_lowercase()).map(|&c| c.to_string()))
+            .collect();
+        let channel_last_active: HashMap<String, u64> = pc
+            .channel_last_active
+            .into_iter()
+            .filter_map(|(ch, ts)| {
+                canonical
+                    .get(&ch.to_lowercase())
+                    .map(|&c| (c.to_string(), ts))
+            })
+            .collect();
 
-        seed.insert(discord_id, pc);
+        seed.insert(
+            discord_id,
+            PersistedPseudoclient {
+                channels,
+                last_active: pc.last_active,
+                channel_last_active,
+                went_offline_at: pc.went_offline_at,
+            },
+        );
     }
 
     seed
@@ -274,7 +317,7 @@ mod tests {
         pm.ensure_in_channel(42, "#general", 1_000_000);
         pm.record_activity(42, "#general", 1_000_100);
 
-        let snapshot = snapshot_from_pm(&pm);
+        let snapshot = snapshot_from_state(&pm, &HashMap::new());
         assert_eq!(snapshot.version, STATE_VERSION);
 
         let pc = &snapshot.pseudoclients["42"];
@@ -296,10 +339,24 @@ mod tests {
         );
         pm.mark_needs_reintroduce(42);
 
-        let snapshot = snapshot_from_pm(&pm);
+        let mut seeds = HashMap::new();
+        seeds.insert(
+            99,
+            PersistedPseudoclient {
+                channels: vec!["#general".into()],
+                last_active: 500,
+                channel_last_active: HashMap::new(),
+                went_offline_at: Some(500),
+            },
+        );
+        let snapshot = snapshot_from_state(&pm, &seeds);
         assert!(
-            snapshot.pseudoclients.is_empty(),
-            "needs_reintroduce entries should be skipped"
+            snapshot.pseudoclients.contains_key("42"),
+            "needs_reintroduce entries keep valid persisted channels/timestamps"
+        );
+        assert!(
+            snapshot.pseudoclients.contains_key("99"),
+            "unconsumed seed_state entries must be preserved in snapshot"
         );
     }
 
@@ -332,5 +389,26 @@ mod tests {
         let pc = &loaded.pseudoclients["42"];
         assert!(pc.channel_last_active.is_empty());
         assert_eq!(pc.went_offline_at, None);
+    }
+
+    #[test]
+    fn load_state_checks_version_before_v1_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v2.json");
+        std::fs::write(&path, r#"{"version": 2, "entries": []}"#).unwrap();
+        let err = load_state(&path).unwrap_err();
+        assert!(
+            matches!(err, PersistError::UnsupportedVersion(2)),
+            "expected UnsupportedVersion(2), got {err:?}"
+        );
+    }
+
+    #[test]
+    fn into_seed_map_matches_channels_case_insensitively() {
+        let state = sample_state();
+        let seed = into_seed_map(state, &["#GENERAL"]);
+        let pc = &seed[&42];
+        assert_eq!(pc.channels, vec!["#GENERAL"]);
+        assert!(pc.channel_last_active.contains_key("#GENERAL"));
     }
 }

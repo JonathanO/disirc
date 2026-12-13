@@ -98,40 +98,39 @@ pub(crate) fn irc_to_discord_command(
     let use_webhook = webhook_url.is_some();
     let ping_fixed_nick = ping_fix_nick(sender_nick);
 
-    let (text_body, nick_field) = if let Some(action_body) = extract_action(text) {
-        // CTCP ACTION (/me): "* nick action_body"
-        let fmt = irc_to_discord_formatting(action_body);
-        let with_mentions = convert_irc_mentions(&fmt, resolver);
-        let full = format!("* {ping_fixed_nick} {with_mentions}");
-        let body = truncate_for_discord(&full).into_owned();
-        (body, ping_fixed_nick)
-    } else {
-        // Regular PRIVMSG or NOTICE
-        let fmt = irc_to_discord_formatting(text);
-        let mut with_mentions = convert_irc_mentions(&fmt, resolver);
-        if irc_nick_colon_mention {
-            with_mentions = convert_nick_colon_mention(&with_mentions, resolver);
-        }
-        let content = if is_notice {
-            format!("*{with_mentions}*")
+    let (text_body, nick_field, effective_webhook) =
+        if !is_notice && let Some(action_body) = extract_action(text) {
+            // CTCP ACTION (/me): "* nick action_body" sent as plain text
+            // (Spec 04: avoids repeating nick in webhook username + body).
+            let with_mentions = convert_irc_mentions(action_body, resolver);
+            let fmt = irc_to_discord_formatting(&with_mentions);
+            let full = format!("* {ping_fixed_nick} {fmt}");
+            let body = truncate_for_discord(&full).into_owned();
+            (body, sender_nick.to_string(), None)
         } else {
-            with_mentions
-        };
+            // Regular PRIVMSG or NOTICE: resolve mentions before IRC-to-Discord
+            // markdown conversion so bold/underlined `@nick` mentions resolve.
+            let mut with_mentions = convert_irc_mentions(text, resolver);
+            if irc_nick_colon_mention {
+                with_mentions = convert_nick_colon_mention(&with_mentions, resolver);
+            }
+            let fmt = irc_to_discord_formatting(&with_mentions);
+            let content = if is_notice { format!("*{fmt}*") } else { fmt };
 
-        if use_webhook {
-            let body = truncate_for_discord(&content).into_owned();
-            (body, ping_fixed_nick)
-        } else {
-            // Plain path: embed nick in the message text as "**[nick]** content"
-            let plain = format!("**[{ping_fixed_nick}]** {content}");
-            let body = truncate_for_discord(&plain).into_owned();
-            (body, sender_nick.to_string())
-        }
-    };
+            if use_webhook {
+                let body = truncate_for_discord(&content).into_owned();
+                (body, ping_fixed_nick, webhook_url.map(str::to_string))
+            } else {
+                // Plain path: embed nick in the message text as "**[nick]** content"
+                let plain = format!("**[{ping_fixed_nick}]** {content}");
+                let body = truncate_for_discord(&plain).into_owned();
+                (body, sender_nick.to_string(), None)
+            }
+        };
 
     DiscordCommand::SendMessage {
         channel_id,
-        webhook_url: webhook_url.map(str::to_string),
+        webhook_url: effective_webhook,
         sender_nick: nick_field,
         text: text_body,
     }

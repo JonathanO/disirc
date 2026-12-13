@@ -62,7 +62,7 @@ pub(crate) fn route_irc_to_discord(
     resolver: &dyn IrcMentionResolver,
     irc_nick_colon_mention: bool,
 ) -> Option<DiscordCommand> {
-    if pm.is_our_uid(from_uid) {
+    if pm.is_our_sid_uid(from_uid) {
         return None;
     }
     let bridge = bridge_map.by_irc_channel(target)?;
@@ -80,8 +80,8 @@ pub(crate) fn route_irc_to_discord(
 
 /// Route an IRC PRIVMSG addressed to a pseudoclient UID as a Discord DM.
 ///
-/// Returns `Some(SendDm)` if the target is one of our pseudoclients, `None`
-/// otherwise (not a pseudoclient UID — could be a channel or external user).
+/// Returns `Some(SendDm)` if the target is one of our pseudoclients and the
+/// sender is not on our server SID, `None` otherwise.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn route_irc_to_dm(
     pm: &PseudoclientManager,
@@ -92,6 +92,9 @@ pub(crate) fn route_irc_to_dm(
     resolver: &dyn IrcMentionResolver,
     irc_nick_colon_mention: bool,
 ) -> Option<DiscordCommand> {
+    if pm.is_our_sid_uid(from_uid) {
+        return None;
+    }
     // Only handle messages addressed to our pseudoclients.
     let pseudoclient = pm.get_by_uid(target)?;
     let nick = irc_state.nick_of(from_uid).unwrap_or(from_uid);
@@ -147,8 +150,11 @@ pub(crate) fn route_dm_to_irc(
     referenced_content: Option<&str>,
     resolver: &dyn DiscordResolver,
 ) -> DmRouteResult {
-    // The Discord user must have an active pseudoclient.
-    let Some(sender) = pm.get_by_discord_id(author_id) else {
+    // The Discord user must have an active (not dead/pending) pseudoclient.
+    let Some(sender) = pm
+        .get_by_discord_id(author_id)
+        .filter(|ps| !ps.needs_reintroduce)
+    else {
         return DmRouteResult::Error(
             "Unable to relay message — you don't have an active IRC presence. \
              Send a message in a bridged channel first."
@@ -161,13 +167,14 @@ pub(crate) fn route_dm_to_irc(
         // The nick in the prefix has a ping-fix ZWSP — strip it for lookup.
         let clean_nick: String = raw_nick.replace('\u{200B}', "");
         if let Some(target_uid) = find_irc_uid_by_nick(irc_state, pm, &clean_nick) {
-            let formatted = format_dm_to_irc(content, resolver);
+            let lines = crate::formatting::discord_to_irc(content, resolver);
             return DmRouteResult::Relay {
                 from_uid: sender.uid.clone(),
                 target_uid,
-                text: formatted,
+                lines,
             };
         }
+        return DmRouteResult::Error(format!("{clean_nick} is not currently online on IRC."));
     }
 
     // 2. Try nick-colon addressing: "nick: message"
@@ -180,11 +187,11 @@ pub(crate) fn route_dm_to_irc(
             && let Some(target_uid) = find_irc_uid_by_nick(irc_state, pm, potential_nick)
         {
             let text_after = &content[colon_pos + 2..];
-            let formatted = format_dm_to_irc(text_after, resolver);
+            let lines = crate::formatting::discord_to_irc(text_after, resolver);
             return DmRouteResult::Relay {
                 from_uid: sender.uid.clone(),
                 target_uid,
-                text: formatted,
+                lines,
             };
         }
     }
@@ -199,11 +206,11 @@ pub(crate) fn route_dm_to_irc(
 /// Result of routing a Discord DM to IRC.
 #[derive(Debug)]
 pub(crate) enum DmRouteResult {
-    /// Relay as an IRC PRIVMSG.
+    /// Relay as one or more IRC PRIVMSGs (empty `lines` means nothing to send).
     Relay {
         from_uid: String,
         target_uid: String,
-        text: String,
+        lines: Vec<String>,
     },
     /// Send an error/help message back to the Discord user as a bot DM.
     Error(String),
@@ -226,19 +233,12 @@ fn find_irc_uid_by_nick(
     None
 }
 
-/// Format a Discord DM message for IRC relay (Discord markdown → IRC control codes).
-/// Returns the first line only (DMs are typically short).
-fn format_dm_to_irc(content: &str, resolver: &dyn DiscordResolver) -> String {
-    use crate::formatting::discord_to_irc;
-    let lines = discord_to_irc(content, resolver);
-    lines.into_iter().next().unwrap_or_default()
-}
-
 /// Route one Discord `MessageReceived` event to IRC.
 ///
-/// Returns the `S2SCommand`s to send.  Introduces the pseudoclient on-demand
+/// Returns the `S2SCommand`s to send. Introduces the pseudoclient on-demand
 /// (to the single mapped channel) if it is not yet known to `pm`.
-/// Returns an empty vec when `channel_id` is not mapped.
+/// Returns an empty vec when `channel_id` is not mapped or the message has no
+/// relayable content or attachments.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn route_discord_to_irc(
     pm: &mut PseudoclientManager,
@@ -257,6 +257,9 @@ pub(crate) fn route_discord_to_irc(
     let Some(bridge) = bridge_map.by_discord_id(channel_id) else {
         return vec![];
     };
+    if content.trim().is_empty() && attachments.is_empty() {
+        return vec![];
+    }
     let irc_channel = bridge.irc_channel.clone();
 
     // Ensure a live pseudoclient exists for this author.
@@ -281,6 +284,9 @@ pub(crate) fn route_discord_to_irc(
             DiscordPresence::Offline,
         ) {
             cmds.push(state.introduce_command(&ident));
+            if let Some(away) = state.away_command() {
+                cmds.push(away);
+            }
         }
     }
 
@@ -889,7 +895,7 @@ mod tests {
         let cmd = route_irc_to_dm(
             &pm,
             &irc,
-            "001EXT001",
+            "009EXT001",
             &uid,
             "hello",
             &NullIrcResolver,
@@ -905,6 +911,18 @@ mod tests {
             ),
             "expected SendDm to user 42; got: {cmd:?}"
         );
+
+        // Messages from our own SID ("001...") must be dropped (loop prevention).
+        let looped = route_irc_to_dm(
+            &pm,
+            &irc,
+            "001OTHER1",
+            &uid,
+            "loop",
+            &NullIrcResolver,
+            false,
+        );
+        assert!(looped.is_none(), "DM from our own SID must be filtered");
     }
 
     #[test]
@@ -955,14 +973,13 @@ mod tests {
             DmRouteResult::Relay {
                 from_uid,
                 target_uid,
-                text,
+                lines,
             } => {
                 assert_eq!(target_uid, "001BOB001");
-                // The relayed text should be exactly "hey there" (formatted via
-                // discord_to_irc which is a no-op for plain text).
                 assert_eq!(
-                    text, "hey there",
-                    "text should be the message after stripping nick: prefix"
+                    lines,
+                    vec!["hey there".to_string()],
+                    "lines should be the message after stripping nick: prefix"
                 );
                 assert_eq!(from_uid, pm.get_by_discord_id(42).unwrap().uid);
             }

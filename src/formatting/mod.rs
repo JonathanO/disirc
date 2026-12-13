@@ -1,6 +1,6 @@
 //! Message formatting transformations between Discord and IRC.
 //!
-//! See `specs/05-formatting.md` for the full specification.
+//! See `specs/05-formatting/spec.md` for the full specification.
 //!
 //! This module is split by direction:
 //! - [`discord_to_irc`] — Discord markdown → IRC control codes, mention

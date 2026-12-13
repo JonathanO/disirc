@@ -21,42 +21,52 @@ pub(crate) trait DiscordResolver {
 /// Replace Discord mention / emoji markup with plain-text equivalents.
 ///
 /// Handles: `<@id>`, `<@!id>`, `<#id>`, `<@&id>`, `<:name:id>`, `<a:name:id>`.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn resolve_mentions(text: &str, resolver: &dyn DiscordResolver) -> String {
     let mut result = String::with_capacity(text.len());
-    let mut chars = text.char_indices().peekable();
+    let mut rest = text;
 
-    while let Some(&(i, ch)) = chars.peek() {
-        if ch == '<'
-            && let Some(end) = text[i..].find('>')
-        {
-            let inner = &text[i + 1..i + end];
+    while let Some(lt) = rest.find('<') {
+        result.push_str(&rest[..lt]);
+        rest = &rest[lt..];
+        if let Some(gt) = rest.find('>') {
+            let inner = &rest[1..gt];
             if let Some(replacement) = resolve_one(inner, resolver) {
                 result.push_str(&replacement);
-                // advance past the closing '>'
-                for _ in 0..=end {
-                    chars.next();
-                }
+                rest = &rest[gt + 1..];
                 continue;
             }
         }
-        result.push(ch);
-        chars.next();
+        result.push('<');
+        rest = &rest[1..];
     }
 
+    result.push_str(rest);
     result
+}
+
+/// Returns `true` if `s` is a non-empty ASCII digit string (Discord snowflake).
+fn is_snowflake(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn resolve_one(inner: &str, resolver: &dyn DiscordResolver) -> Option<String> {
     // Custom/animated emoji: :name:id or a:name:id
     if let Some(rest) = inner.strip_prefix("a:").or_else(|| inner.strip_prefix(':'))
-        && let Some(colon_pos) = rest.find(':')
+        && let Some((name, id)) = rest.split_once(':')
+        && !name.is_empty()
+        && !name.contains(':')
+        && !name.chars().any(char::is_whitespace)
+        && is_snowflake(id)
     {
-        return Some(format!(":{}:", &rest[..colon_pos]));
+        return Some(format!(":{name}:"));
     }
 
     // Role mention: @&id
-    if let Some(id) = inner.strip_prefix("@&") {
+    if let Some(id) = inner.strip_prefix("@&")
+        && is_snowflake(id)
+    {
         let display = resolver
             .resolve_role(id)
             .unwrap_or_else(|| "deleted-role".to_string());
@@ -64,15 +74,17 @@ fn resolve_one(inner: &str, resolver: &dyn DiscordResolver) -> Option<String> {
     }
 
     // User mention: @!id (legacy) or @id
-    if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@')) {
-        let display = resolver
-            .resolve_user(id)
-            .unwrap_or_else(|| format!("@{id}"));
+    if let Some(id) = inner.strip_prefix("@!").or_else(|| inner.strip_prefix('@'))
+        && is_snowflake(id)
+    {
+        let display = resolver.resolve_user(id).unwrap_or_else(|| id.to_string());
         return Some(format!("@{display}"));
     }
 
     // Channel mention: #id
-    if let Some(id) = inner.strip_prefix('#') {
+    if let Some(id) = inner.strip_prefix('#')
+        && is_snowflake(id)
+    {
         let display = resolver
             .resolve_channel(id)
             .unwrap_or_else(|| "deleted-channel".to_string());
@@ -89,198 +101,277 @@ fn resolve_one(inner: &str, resolver: &dyn DiscordResolver) -> Option<String> {
 /// Characters that can be backslash-escaped in Discord markdown.
 const ESCAPABLE: &[char] = &['*', '_', '~', '`', '>', '#', '-', '\\', '|'];
 
-/// Sentinel range for escaped characters. Each escapable char gets its own
-/// unique PUA codepoint so `str::find()` never confuses it with real markers.
-/// `ESCAPABLE[i]` maps to `char::from_u32(ESCAPE_BASE + i)`.
-const ESCAPE_BASE: u32 = 0xF_0000;
+/// A segment of Discord text: either protected code or plain text to format.
+#[derive(Debug, PartialEq, Eq)]
+enum Segment<'a> {
+    Plain(&'a str),
+    Code(&'a str),
+}
+
+/// Split `text` into plain-text and protected-code segments without using
+/// sentinel characters.
+///
+/// Backslash-escaped backticks in plain text do not open code spans. Inside a
+/// code span, backslashes are literal.
+fn split_code_segments(text: &str) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
+    let bytes = text.as_bytes();
+    let mut plain_start = 0usize;
+    let mut skip_until = 0usize;
+
+    for (i, ch) in text.char_indices() {
+        if i < skip_until {
+            continue;
+        }
+        // Backslash followed by an escapable ASCII character in plain text:
+        // skip both bytes so `\` suppresses a following `` ` `` or `\`.
+        if let Some(after_bs) = text[i..].strip_prefix('\\')
+            && let Some(next_ch) = after_bs.chars().next()
+            && ESCAPABLE.contains(&next_ch)
+        {
+            skip_until = i + 2;
+            continue;
+        }
+
+        if ch == '`' {
+            let run_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+            let close_end = if run_len >= 3 {
+                // Fenced code block delimiter ` ``` `: match next ` ``` `.
+                text[i + 3..].find("```").map(|rel| i + 3 + rel + 3)
+            } else {
+                // Inline code span of exact length 1 or 2: match exact run.
+                find_exact_backtick_run(&text[i + run_len..], run_len)
+                    .map(|rel| i + run_len + rel + run_len)
+            };
+
+            if let Some(end) = close_end {
+                if plain_start < i {
+                    segments.push(Segment::Plain(&text[plain_start..i]));
+                }
+                segments.push(Segment::Code(&text[i..end]));
+                skip_until = end;
+                plain_start = end;
+            } else {
+                // Unclosed backtick run: leave it as plain text and keep scanning
+                // so later code spans are still protected.
+                skip_until = i + run_len.min(3);
+            }
+        }
+    }
+
+    if plain_start < text.len() {
+        segments.push(Segment::Plain(&text[plain_start..]));
+    }
+
+    segments
+}
+
+/// Find the byte offset of a run of exactly `expected` backticks in `haystack`.
+fn find_exact_backtick_run(haystack: &str, expected: usize) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'`' && (i == 0 || bytes[i - 1] != b'`') {
+            let run = bytes[i..].iter().take_while(|&&x| x == b'`').count();
+            if run == expected {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
 
 /// Convert Discord markdown formatting to IRC control codes.
 ///
-/// Processing order matches Discord's simple-markdown parser:
-/// 1. Backslash escapes
-/// 2. Code blocks / inline code (protected from further formatting)
-/// 3. Underline `__` (before single `_`)
-/// 4. Bold `**` (before single `*`)
-/// 5. Italic `*` and word-boundary `_`
-/// 6. Strikethrough `~~` — passed through unchanged
+/// Code blocks and inline code are protected first. Outside code spans,
+/// backslash escapes suppress markdown markers, then `__`, `**`, `*`, and
+/// word-boundary `_` are converted. Strikethrough `~~` passes through unchanged.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn markdown_to_irc(text: &str) -> String {
-    // Step 1: Replace backslash escapes with sentinels
-    let mut result = replace_backslash_escapes(text);
-
-    // Step 2: Protect code spans (they suppress all formatting)
-    let (protected, code_spans) = protect_code_spans(&result);
-    result = protected;
-
-    // Step 3: Underline __text__ → \x1ftext\x1f (before single _)
-    result = replace_paired_marker(&result, "__", IRC_UNDERLINE);
-
-    // Step 4: Bold **text** → \x02text\x02
-    result = replace_paired_marker(&result, "**", IRC_BOLD);
-
-    // Step 5a: Italic *text* → \x1dtext\x1d
-    result = replace_paired_marker(&result, "*", IRC_ITALIC);
-
-    // Step 5b: Italic _text_ → \x1dtext\x1d (word boundary only)
-    result = replace_word_boundary_underscores(&result);
-
-    // Step 6: Strikethrough ~~text~~ → pass through unchanged
-
-    // Restore code spans and escaped characters
-    result = restore_code_spans(&result, &code_spans);
-    result = restore_escaped_chars(&result);
-
-    result
+    format_discord_text(text, None)
 }
 
-/// Map an escapable character to its unique PUA sentinel.
-fn escape_to_sentinel(ch: char) -> Option<char> {
-    ESCAPABLE
-        .iter()
-        .position(|&c| c == ch)
-        .and_then(|i| char::from_u32(ESCAPE_BASE + i as u32))
-}
-
-/// Map a PUA sentinel back to the original character.
-fn sentinel_to_char(ch: char) -> Option<char> {
-    let code = ch as u32;
-    if code >= ESCAPE_BASE && (code - ESCAPE_BASE) < ESCAPABLE.len() as u32 {
-        Some(ESCAPABLE[(code - ESCAPE_BASE) as usize])
-    } else {
-        None
+/// Convert Discord text (optionally resolving mentions/emojis) to IRC text.
+///
+/// Code spans are extracted first so mentions, emojis, backslashes, and
+/// markdown inside code are never altered. Resolved mention/emoji text is
+/// marked literal so special characters inside usernames or emoji names are
+/// never re-parsed as markdown.
+fn format_discord_text(text: &str, resolver: Option<&dyn DiscordResolver>) -> String {
+    let mut out = String::with_capacity(text.len());
+    for seg in split_code_segments(text) {
+        match seg {
+            Segment::Code(raw) => out.push_str(raw),
+            Segment::Plain(raw) => format_plain_segment(raw, resolver, &mut out),
+        }
     }
+    out
 }
 
-/// Replace `\X` with a unique sentinel for each escapable character.
-fn replace_backslash_escapes(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
+/// A character together with whether it is literal (escaped or resolved from
+/// a mention/emoji) and therefore ineligible to act as a markdown delimiter.
+#[derive(Clone, Copy)]
+struct Token {
+    ch: char,
+    literal: bool,
+}
 
-    while let Some(ch) = chars.next() {
-        if ch == '\\'
-            && let Some(&next) = chars.peek()
-            && let Some(sentinel) = escape_to_sentinel(next)
-        {
-            chars.next();
-            result.push(sentinel);
+fn format_plain_segment(raw: &str, resolver: Option<&dyn DiscordResolver>, out: &mut String) {
+    let mut tokens = tokenize_plain(raw, resolver);
+    tokens = replace_paired_tokens(&tokens, "__", IRC_UNDERLINE);
+    tokens = replace_paired_tokens(&tokens, "**", IRC_BOLD);
+    tokens = replace_paired_tokens(&tokens, "*", IRC_ITALIC);
+    tokens = replace_word_boundary_underscores(&tokens);
+    out.extend(tokens.into_iter().map(|t| t.ch));
+}
+
+fn tokenize_plain(raw: &str, resolver: Option<&dyn DiscordResolver>) -> Vec<Token> {
+    let mut tokens = Vec::with_capacity(raw.len());
+    let mut skip_until = 0usize;
+
+    for (i, ch) in raw.char_indices() {
+        if i < skip_until {
             continue;
         }
-        result.push(ch);
+        let rest = &raw[i..];
+        if let Some(after_bs) = rest.strip_prefix('\\')
+            && let Some(next_ch) = after_bs.chars().next()
+            && ESCAPABLE.contains(&next_ch)
+        {
+            tokens.push(Token {
+                ch: next_ch,
+                literal: true,
+            });
+            skip_until = i + 1 + next_ch.len_utf8();
+            continue;
+        }
+
+        if let Some(res) = resolver
+            && ch == '<'
+            && let Some(gt) = rest.find('>')
+            && let Some(replacement) = resolve_one(&rest[1..gt], res)
+        {
+            for rch in replacement.chars() {
+                tokens.push(Token {
+                    ch: rch,
+                    literal: true,
+                });
+            }
+            skip_until = i + gt + 1;
+            continue;
+        }
+
+        tokens.push(Token { ch, literal: false });
     }
 
-    result
+    tokens
 }
 
-/// Restore sentinel characters to their literal form.
-fn restore_escaped_chars(text: &str) -> String {
-    text.chars()
-        .map(|ch| sentinel_to_char(ch).unwrap_or(ch))
-        .collect()
+fn matches_marker(tokens: &[Token], pos: usize, marker: &[char]) -> bool {
+    tokens.get(pos..pos + marker.len()).is_some_and(|window| {
+        window
+            .iter()
+            .zip(marker)
+            .all(|(t, &mc)| !t.literal && t.ch == mc)
+    })
 }
 
-/// Sentinel marking the start and end of a code placeholder.
-/// Uses a PUA codepoint well above the escape sentinel range.
-const CODE_SENTINEL: char = '\u{F_0100}';
+/// Replace paired unescaped markers (e.g. `**text**`) with `code + text + code`.
+fn replace_paired_tokens(tokens: &[Token], marker: &str, code: char) -> Vec<Token> {
+    let m: Vec<char> = marker.chars().collect();
+    let mlen = m.len();
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut skip_until = 0usize;
 
-/// Extract code blocks and inline code, replacing them with placeholders.
-///
-/// Returns the modified text and a vec of the extracted code spans.
-fn protect_code_spans(text: &str) -> (String, Vec<String>) {
-    let mut result = String::with_capacity(text.len());
-    let mut spans: Vec<String> = Vec::new();
-    let mut remaining = text;
-
-    loop {
-        // The first backtick starts the next code span; it opens a block iff
-        // it begins a triple backtick.  (A "```" match can never occur before
-        // the first '`', so a separate find("```") would be redundant.)
-        let Some(pos) = remaining.find('`') else {
-            result.push_str(remaining);
-            break;
-        };
-        let (before, from_open) = remaining.split_at(pos);
-        let delimiter = if from_open.starts_with("```") {
-            "```"
-        } else {
-            "`"
-        };
-
-        // Look for the closing delimiter.  `rest` starts after it, so every
-        // pass makes `remaining` shorter and the loop always ends.
-        let Some((code, rest)) = from_open[delimiter.len()..].split_once(delimiter) else {
-            result.push_str(remaining);
-            break;
-        };
-
-        result.push_str(before);
-        result.push(CODE_SENTINEL);
-        let idx = spans.len();
-        result.push_str(&idx.to_string());
-        result.push(CODE_SENTINEL);
-        spans.push(format!("{delimiter}{code}{delimiter}"));
-
-        remaining = rest;
+    for (i, &tok) in tokens.iter().enumerate() {
+        if i < skip_until {
+            continue;
+        }
+        if matches_marker(tokens, i, &m) {
+            let close = (i + mlen..=tokens.len().saturating_sub(mlen))
+                .find(|&j| matches_marker(tokens, j, &m));
+            if let Some(close_pos) = close {
+                let inner = &tokens[i + mlen..close_pos];
+                if inner.is_empty() {
+                    // Empty content between markers — leave opening marker as-is.
+                    out.extend_from_slice(&tokens[i..i + mlen]);
+                    skip_until = i + mlen;
+                    continue;
+                }
+                out.push(Token {
+                    ch: code,
+                    literal: false,
+                });
+                out.extend_from_slice(inner);
+                out.push(Token {
+                    ch: code,
+                    literal: false,
+                });
+                skip_until = close_pos + mlen;
+                continue;
+            }
+        }
+        out.push(tok);
     }
 
-    (result, spans)
+    out
 }
 
-/// Restore protected code spans from their placeholders.
-fn restore_code_spans(text: &str, spans: &[String]) -> String {
-    let mut result = text.to_string();
-    for (i, span) in spans.iter().enumerate() {
-        let placeholder = format!("{CODE_SENTINEL}{i}{CODE_SENTINEL}");
-        result = result.replacen(&placeholder, span, 1);
+fn is_underscore_boundary(tok: Option<Token>) -> bool {
+    match tok {
+        None => true,
+        Some(t) => {
+            t.ch.is_whitespace()
+                || (!t.literal && matches!(t.ch, IRC_BOLD | IRC_UNDERLINE | IRC_ITALIC))
+        }
     }
-    result
 }
 
 /// Replace `_text_` with italic only when underscores are at word boundaries.
 ///
-/// Discord does not treat intraword underscores as italic markers.
-/// E.g. `some_variable_name` is NOT rendered as italic.
-fn replace_word_boundary_underscores(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let chars: Vec<char> = text.chars().collect();
-    // Characters before this index were already emitted inside an italic span.
-    // A `for` loop visits each index once, so the loop always ends.
+/// Discord does not treat intraword underscores (`some_variable_name`) or bare
+/// underscore runs (`___`) as italic markers.
+fn replace_word_boundary_underscores(tokens: &[Token]) -> Vec<Token> {
+    let mut result = Vec::with_capacity(tokens.len());
     let mut skip_to = 0;
 
-    for (i, &ch) in chars.iter().enumerate() {
+    for (i, &tok) in tokens.iter().enumerate() {
         if i < skip_to {
             continue;
         }
-        if ch == '_' {
-            // Check if this _ is at a word boundary (start of string or preceded by whitespace)
-            let at_word_start = i == 0 || chars[i - 1].is_whitespace();
-
-            if at_word_start {
-                // Look for closing _ at a word boundary
-                if let Some(close) = find_word_boundary_close(&chars, i + 1) {
-                    let inner = &chars[i + 1..close];
-                    if !inner.is_empty() {
-                        result.push(IRC_ITALIC);
-                        result.extend(inner);
-                        result.push(IRC_ITALIC);
-                        skip_to = close + 1;
-                        continue;
-                    }
+        if !tok.literal && tok.ch == '_' {
+            let prev = i.checked_sub(1).map(|idx| tokens[idx]);
+            if is_underscore_boundary(prev)
+                && let Some(close) = find_word_boundary_close(tokens, i + 1)
+            {
+                let inner = &tokens[i + 1..close];
+                if !inner.is_empty() && !inner.iter().all(|t| t.ch == '_') {
+                    result.push(Token {
+                        ch: IRC_ITALIC,
+                        literal: false,
+                    });
+                    result.extend_from_slice(inner);
+                    result.push(Token {
+                        ch: IRC_ITALIC,
+                        literal: false,
+                    });
+                    skip_to = close + 1;
+                    continue;
                 }
             }
         }
-        result.push(ch);
+        result.push(tok);
     }
 
     result
 }
 
-/// Find the position of a closing `_` that is at a word boundary
-/// (followed by whitespace or end of string).
-fn find_word_boundary_close(chars: &[char], start: usize) -> Option<usize> {
-    for j in start..chars.len() {
-        if chars[j] == '_' {
-            let at_word_end = j + 1 >= chars.len() || chars[j + 1].is_whitespace();
-            if at_word_end {
+/// Find the position of a closing unescaped `_` at a word boundary.
+fn find_word_boundary_close(tokens: &[Token], start: usize) -> Option<usize> {
+    for j in start..tokens.len() {
+        if !tokens[j].literal && tokens[j].ch == '_' {
+            let next = tokens.get(j + 1).copied();
+            if is_underscore_boundary(next) {
                 return Some(j);
             }
         }
@@ -288,49 +379,11 @@ fn find_word_boundary_close(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
-/// Replace paired markers like `**text**` with `code + text + code`.
-fn replace_paired_marker(text: &str, marker: &str, code: char) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut remaining = text;
-
-    // Every pass continues after at least one whole marker, and markers are
-    // non-empty, so `remaining` always gets shorter and the loop always ends.
-    loop {
-        let Some((before, after_open)) = remaining.split_once(marker) else {
-            result.push_str(remaining);
-            break;
-        };
-
-        // Look for closing marker
-        let Some((inner, rest)) = after_open.split_once(marker) else {
-            // No closing marker — push rest and break
-            result.push_str(remaining);
-            break;
-        };
-
-        if inner.is_empty() {
-            // Empty content between markers — leave the opening marker as-is
-            result.push_str(before);
-            result.push_str(marker);
-            remaining = after_open;
-            continue;
-        }
-
-        result.push_str(before);
-        result.push(code);
-        result.push_str(inner);
-        result.push(code);
-        remaining = rest;
-    }
-
-    result
-}
-
 // ---------------------------------------------------------------------------
 // Newline splitting, code blocks, length splitting
 // ---------------------------------------------------------------------------
 
-/// Maximum number of lines to send for a single Discord message.
+/// Maximum number of content lines to send for a single Discord message.
 const MAX_LINES: usize = 5;
 
 /// Maximum byte length for a single IRC line (message body only).
@@ -342,17 +395,17 @@ const CODE_CONTINUATION: &str = "\x02>\x02 ";
 /// Split a formatted message into IRC `PRIVMSG` lines.
 ///
 /// Handles:
-/// - Newline normalization and splitting (max 5 lines)
-/// - Code block continuation prefixing
-/// - Length splitting at word boundaries
+/// - Newline normalization and stripping NUL / `\x01` (CTCP)
+/// - Code block continuation prefixing (single-line and multi-line)
+/// - Max-line truncation (`MAX_LINES` content lines + optional summary line)
+/// - Length splitting at grapheme-safe word boundaries
 #[must_use]
 pub(crate) fn split_for_irc(text: &str) -> Vec<String> {
-    // Normalise newlines, and remove NUL.  IRC lines cannot carry CR, LF, or
-    // NUL; each line break becomes a separate line, and NUL has no meaning.
+    // Normalize newlines and remove NUL and CTCP (\x01) delimiters.
     let text = text
         .replace("\r\n", "\n")
         .replace('\r', "\n")
-        .replace('\0', "");
+        .replace(['\0', '\x01'], "");
 
     // Process code blocks: first line as-is, rest with continuation prefix
     let lines = split_code_blocks(&text);
@@ -380,38 +433,85 @@ pub(crate) fn split_for_irc(text: &str) -> Vec<String> {
     result
 }
 
-/// Process code blocks: first line as-is, subsequent lines get continuation prefix.
+/// Process code blocks: first non-empty line as-is, subsequent lines get
+/// continuation prefix.
 fn split_code_blocks(text: &str) -> Vec<String> {
     let mut lines = Vec::new();
     let mut in_code_block = false;
     let mut first_line_of_block = true;
 
     for line in text.split('\n') {
-        if line.starts_with("```") {
-            in_code_block = !in_code_block;
-            first_line_of_block = true;
-            // Skip the ``` marker line itself (both opening and closing)
-            continue;
-        }
-
         if in_code_block {
+            if let Some(after_close) = line.strip_prefix("```") {
+                in_code_block = false;
+                first_line_of_block = true;
+                if !after_close.is_empty() {
+                    lines.push(after_close.to_string());
+                }
+                continue;
+            }
+            if let Some(before_close) = line.strip_suffix("```") {
+                if first_line_of_block {
+                    lines.push(before_close.to_string());
+                } else {
+                    lines.push(format!("{CODE_CONTINUATION}{before_close}"));
+                }
+                in_code_block = false;
+                first_line_of_block = true;
+                continue;
+            }
+            if line.is_empty() {
+                continue;
+            }
             if first_line_of_block {
                 lines.push(line.to_string());
                 first_line_of_block = false;
             } else {
                 lines.push(format!("{CODE_CONTINUATION}{line}"));
             }
-        } else if !line.is_empty() {
-            lines.push(line.to_string());
+        } else {
+            if let Some(after_open) = line.strip_prefix("```") {
+                if let Some(inner) = after_open.strip_suffix("```") {
+                    // Single-line code block: ```content```
+                    if !inner.is_empty() {
+                        lines.push(inner.to_string());
+                    }
+                } else {
+                    in_code_block = true;
+                    first_line_of_block = true;
+                }
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(line.to_string());
+            }
         }
     }
 
     lines
 }
 
+/// Find the byte offset of the last standalone ASCII space grapheme cluster
+/// strictly inside `text[1..boundary]`.
+///
+/// Under UAX #29, `' '` followed by a combining mark (e.g. `U+0301`) or
+/// preceded by a `Prepend` character forms a multi-character grapheme cluster,
+/// so `rfind(' ')` alone can split a grapheme cluster. Checking the grapheme
+/// slice `" "` guarantees both sides of the space are grapheme boundaries.
+fn find_standalone_space_before(text: &str, boundary: usize) -> Option<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    text[..boundary]
+        .grapheme_indices(true)
+        .filter(|&(idx, g)| idx > 0 && g == " ")
+        .map(|(idx, _)| idx)
+        .next_back()
+}
+
 /// Split a line that exceeds `max_bytes` at word boundaries.
 ///
-/// Splits are always at valid UTF-8 char boundaries.
+/// Splits are always at valid UTF-8 char boundaries and never break standalone
+/// grapheme clusters (except when a single cluster exceeds `max_bytes`).
 fn split_long_line(line: &str, max_bytes: usize) -> Vec<String> {
     use unicode_segmentation::UnicodeSegmentation;
 
@@ -419,33 +519,18 @@ fn split_long_line(line: &str, max_bytes: usize) -> Vec<String> {
     let mut remaining = line;
 
     while remaining.len() > max_bytes {
-        // Find the last grapheme boundary at or before max_bytes.  A
-        // grapheme boundary is always a char boundary too, so this gives
-        // us safe splitting even for ZWJ sequences, skin-tone modifiers,
-        // and flag pairs.  Falls back to 0 if the first grapheme is
-        // itself longer than max_bytes, causing a hard split.
         let boundary = remaining
             .grapheme_indices(true)
             .take_while(|(i, _)| *i <= max_bytes)
             .last()
             .map_or(0, |(i, _)| i);
         let boundary = if boundary == 0 {
-            // The first grapheme is larger than max_bytes. A ZWJ sequence has
-            // no length limit, so one cluster can exceed any budget.
-            //
-            // Split inside the cluster at the last char boundary that fits.
-            // This breaks the cluster, and the emoji does not render. Emitting
-            // the whole cluster is worse: the IRC server truncates the line at
-            // its own limit, and it can cut the line in the middle of a
-            // character.
             let last_char_start = remaining
                 .char_indices()
                 .take_while(|(i, _)| *i <= max_bytes)
                 .last()
                 .map_or(0, |(i, _)| i);
             if last_char_start == 0 {
-                // Even the first char is larger than max_bytes. Emit that char
-                // alone. This exceeds the budget, but it guarantees progress.
                 remaining
                     .chars()
                     .next()
@@ -457,26 +542,27 @@ fn split_long_line(line: &str, max_bytes: usize) -> Vec<String> {
             boundary
         };
 
-        // Every branch above must move past at least one byte. A boundary of 0
-        // pushes an empty string and leaves `remaining` unchanged, so the loop
-        // never ends.
         debug_assert!(boundary > 0, "split_long_line must make progress");
 
-        // Find last space before the grapheme boundary.  ASCII space is
-        // always its own grapheme, so a space position is already on a
-        // grapheme boundary.
-        match remaining[..boundary].rfind(' ') {
-            Some(0) | None => {
-                // No usable space — hard-split at grapheme boundary.
+        // If `boundary` already sits immediately before a standalone space
+        // grapheme, emit the full prefix and consume that space.
+        if remaining[boundary..].graphemes(true).next() == Some(" ")
+            && let Some(after_space) = remaining[boundary..].strip_prefix(' ')
+        {
+            parts.push(remaining[..boundary].to_string());
+            remaining = after_space;
+            continue;
+        }
+
+        match find_standalone_space_before(remaining, boundary) {
+            None => {
                 parts.push(remaining[..boundary].to_string());
                 remaining = &remaining[boundary..];
             }
             Some(space_pos) => {
-                // `rest` starts with the space, and `space_pos` is not 0, so
-                // `line` is not empty and `remaining` always gets shorter.
-                let (line, rest) = remaining.split_at(space_pos);
-                parts.push(line.to_string());
-                remaining = &rest[1..]; // skip the ASCII space
+                let (head, rest) = remaining.split_at(space_pos);
+                parts.push(head.to_string());
+                remaining = &rest[1..];
             }
         }
     }
@@ -497,8 +583,7 @@ fn split_long_line(line: &str, max_bytes: usize) -> Vec<String> {
 /// Returns a list of lines to send as separate `PRIVMSG` messages.
 #[must_use]
 pub(crate) fn discord_to_irc(text: &str, resolver: &dyn DiscordResolver) -> Vec<String> {
-    let resolved = resolve_mentions(text, resolver);
-    let formatted = markdown_to_irc(&resolved);
+    let formatted = format_discord_text(text, Some(resolver));
     split_for_irc(&formatted)
 }
 
@@ -555,7 +640,7 @@ mod tests {
     #[test]
     fn resolve_unknown_user_mention() {
         let r = resolve_mentions("<@999>", &StubResolver);
-        assert_eq!(r, "@@999");
+        assert_eq!(r, "@999");
     }
 
     #[test]
@@ -754,21 +839,6 @@ mod tests {
         assert_eq!(markdown_to_irc("\\hello"), "\\hello");
     }
 
-    #[test]
-    fn sentinel_to_char_rejects_one_past_end() {
-        let one_past = char::from_u32(ESCAPE_BASE + ESCAPABLE.len() as u32).unwrap();
-        assert_eq!(sentinel_to_char(one_past), None);
-    }
-
-    #[test]
-    fn sentinel_to_char_accepts_last_valid() {
-        let last_valid = char::from_u32(ESCAPE_BASE + ESCAPABLE.len() as u32 - 1).unwrap();
-        assert_eq!(
-            sentinel_to_char(last_valid),
-            Some(*ESCAPABLE.last().unwrap())
-        );
-    }
-
     // -- Intraword underscores -----------------------------------------------
 
     #[test]
@@ -860,47 +930,48 @@ mod tests {
         );
     }
 
-    // ---- protect_code_spans: delimiter selection and round-trip -----------
-    //
-    // `protect_code_spans` finds the first backtick and treats it as a block
-    // delimiter iff it begins a "```".  These tests pin that decision and the
-    // span-boundary arithmetic.  The equivalence they establish is the one the
-    // old `t <= s` match-guard exclusion used to assert by comment alone:
-    // whichever delimiter is chosen, *all* code content ends up protected,
-    // because any leftover backticks are re-parsed on the next iteration.
+    // ---- split_code_segments: delimiter selection and round-trip ----------
 
-    /// A triple backtick at position 0 must be taken as one block span,
-    /// not as an inline span containing two stray backticks.
+    fn extract_code_spans(text: &str) -> Vec<&str> {
+        split_code_segments(text)
+            .into_iter()
+            .filter_map(|seg| match seg {
+                Segment::Code(s) => Some(s),
+                Segment::Plain(_) => None,
+            })
+            .collect()
+    }
+
+    fn reconstruct_segments(segments: &[Segment<'_>]) -> String {
+        let mut out = String::new();
+        for seg in segments {
+            match seg {
+                Segment::Plain(s) | Segment::Code(s) => out.push_str(s),
+            }
+        }
+        out
+    }
+
     #[test]
     fn triple_backtick_is_protected_as_a_single_block_span() {
-        let (out, spans) = protect_code_spans("```code```");
-        assert_eq!(spans, vec!["```code```".to_string()]);
-        assert!(!out.contains('`'), "no backticks may leak: {out:?}");
+        let segs = split_code_segments("```code```");
+        assert_eq!(segs, vec![Segment::Code("```code```")]);
     }
 
-    /// A lone backtick pair is an inline span.
     #[test]
     fn single_backtick_is_protected_as_an_inline_span() {
-        let (_out, spans) = protect_code_spans("`code`");
-        assert_eq!(spans, vec!["`code`".to_string()]);
+        assert_eq!(extract_code_spans("`code`"), vec!["`code`"]);
     }
 
-    /// Block and inline spans in the same text are extracted separately and
-    /// in source order.
     #[test]
     fn block_and_inline_spans_extracted_in_order() {
-        let (_out, spans) = protect_code_spans("```blk``` mid `inl`");
         assert_eq!(
-            spans,
-            vec!["```blk```".to_string(), "`inl`".to_string()],
+            extract_code_spans("```blk``` mid `inl`"),
+            vec!["```blk```", "`inl`"],
             "spans must be captured in source order"
         );
     }
 
-    // Four backticks: the first three open a block whose closing delimiter is
-    // the next triple-backtick run.  Whatever the split, every backtick must
-    // end up inside a captured span or in the trailing remainder — never
-    // silently dropped.
     #[test]
     fn adjacent_backtick_runs_lose_no_content() {
         for input in [
@@ -910,65 +981,46 @@ mod tests {
             "``````",
             "```` ````",
         ] {
-            let (out, spans) = protect_code_spans(input);
-            let restored = restore_code_spans(&out, &spans);
-            assert_eq!(restored, input, "round-trip must be lossless for {input:?}");
+            let segs = split_code_segments(input);
+            assert_eq!(
+                reconstruct_segments(&segs),
+                input,
+                "round-trip must be lossless for {input:?}"
+            );
         }
     }
 
-    /// Unclosed delimiters are passed through verbatim rather than swallowed.
     #[test]
     fn unclosed_delimiter_is_passed_through() {
-        let (out, spans) = protect_code_spans("`unclosed");
-        assert!(spans.is_empty(), "nothing should be extracted");
-        assert_eq!(out, "`unclosed");
+        let segs = split_code_segments("`unclosed");
+        assert_eq!(segs, vec![Segment::Plain("`unclosed")]);
     }
 
     #[test]
     fn text_without_backticks_is_unchanged_and_extracts_nothing() {
-        let (out, spans) = protect_code_spans("plain **text** here");
-        assert_eq!(spans, Vec::<String>::new());
-        assert_eq!(out, "plain **text** here");
+        let segs = split_code_segments("plain **text** here");
+        assert_eq!(segs, vec![Segment::Plain("plain **text** here")]);
     }
 
-    /// Protect-then-restore is the identity for arbitrary text.  This is
-    /// the core equivalence property: no matter which delimiter the
-    /// selection logic picks, no content is lost or duplicated.  It also
-    /// pins the span-boundary arithmetic — an off-by-one in `after_open`
-    /// or `full_span_end` breaks the round-trip.
     #[hegel::test]
-    fn protect_restore_round_trip_is_identity(tc: TestCase) {
-        let s = tc.draw(gs::from_regex(r"[a-z *_~`\n]{0,60}"));
-        let (out, spans) = protect_code_spans(&s);
-        assert_eq!(restore_code_spans(&out, &spans), s);
+    fn split_segments_round_trip_is_identity(tc: TestCase) {
+        let s = tc.draw(gs::from_regex(r"[a-z *_~`\\\n]{0,60}"));
+        let segs = split_code_segments(&s);
+        assert_eq!(reconstruct_segments(&segs), s);
     }
 
-    /// Every extracted span must be a substring of the input that both
-    /// starts and ends with a backtick — i.e. the boundaries are real
-    /// delimiter positions, not arbitrary offsets.
     #[hegel::test]
     fn extracted_spans_are_well_formed(tc: TestCase) {
         let s = tc.draw(gs::from_regex(
             r"[a-z ]{0,10}(`{1,3}[a-z ]{0,10}`{1,3}[a-z ]{0,10}){0,3}",
         ));
-        let (_out, spans) = protect_code_spans(&s);
-        for span in &spans {
-            assert!(s.contains(span.as_str()), "span not a substring: {span:?}");
-            assert!(
-                span.starts_with('`'),
-                "span must open with a backtick: {span:?}"
-            );
-            assert!(
-                span.ends_with('`'),
-                "span must close with a backtick: {span:?}"
-            );
+        for span in extract_code_spans(&s) {
+            assert!(s.contains(span), "span not a substring: {span:?}");
+            assert!(span.starts_with('`'), "span must open with `: {span:?}");
+            assert!(span.ends_with('`'), "span must close with `: {span:?}");
         }
     }
 
-    /// Every line `split_for_irc` emits fits the IRC byte budget, for any
-    /// input.  This is the function's entire contract, and until now only
-    /// one example asserted it.  The adversarial strategy supplies no
-    /// spaces, so the word-boundary path cannot be used to satisfy it.
     #[hegel::test]
     fn split_for_irc_lines_never_exceed_limit(tc: TestCase) {
         let text = tc.draw(hegel::one_of!(
@@ -984,17 +1036,15 @@ mod tests {
         }
     }
 
-    /// Content inside a code span is never markdown-converted: whatever
-    /// the delimiter choice, no IRC control codes appear in the output for
-    /// text that is entirely inside backticks.
     #[hegel::test]
     fn code_content_is_never_markdown_converted(tc: TestCase) {
-        let inner = tc.draw(gs::from_regex(r"[a-z]{0,8}(\*\*|__|~~|\*)[a-z]{0,8}"));
+        let marker = tc.draw(gs::sampled_from(vec!["**", "__", "*", "_"]));
+        let word = tc.draw(gs::from_regex(r"[a-z]{1,8}"));
         let fence = tc.draw(gs::from_regex(r"`{1,3}"));
-        let input = format!("{fence}{inner}{fence}");
+        let input = format!("{fence}{marker}{word}{marker}{fence}");
         let out = markdown_to_irc(&input);
         assert!(
-            !out.contains(IRC_BOLD) && !out.contains(IRC_ITALIC),
+            !out.contains(IRC_BOLD) && !out.contains(IRC_ITALIC) && !out.contains(IRC_UNDERLINE),
             "markdown inside code was converted: {input:?} -> {out:?}"
         );
     }
@@ -1150,7 +1200,7 @@ mod tests {
 
     #[test]
     fn replace_paired_marker_empty_inner() {
-        let r = replace_paired_marker("****", "**", '[');
+        let r = markdown_to_irc("****");
         assert_eq!(r, "****");
     }
 
@@ -1327,9 +1377,13 @@ mod tests {
     fn split_for_irc_never_panics(tc: TestCase) {
         let text = tc.draw(gs::from_regex(".{0,2000}"));
         let lines = split_for_irc(&text);
-        // split_for_irc removes NUL, so text that is only NUL and whitespace
-        // gives no lines.
-        assert!(!lines.is_empty() || text.replace('\0', "").trim().is_empty());
+        // split_for_irc removes NUL, CTCP (\x01), and code fence markers, so
+        // text containing only those and whitespace gives no lines.
+        let cleaned = text.replace(['\0', '\x01'], "");
+        let only_fences = cleaned
+            .split(['\r', '\n'])
+            .all(|l| l.trim().is_empty() || l.starts_with("```"));
+        assert!(!lines.is_empty() || only_fences);
     }
 
     /// Every line from `split_for_irc` must respect `MAX_LINE_BYTES`,
@@ -1411,5 +1465,111 @@ mod tests {
             &result, &text,
             "text without angle brackets must survive unchanged"
         );
+    }
+
+    #[hegel::test]
+    fn resolve_mentions_preserves_trailing_text_after_multibyte_emoji(tc: TestCase) {
+        let name = tc.draw(gs::from_regex("[a-z\u{00E9}\u{3042}]{1,10}"));
+        let id = tc.draw(gs::from_regex("[1-9][0-9]{0,17}"));
+        let tail = tc.draw(gs::from_regex("[a-z0-9 !?]{1,20}"));
+        let input = format!("<:{name}:{id}>{tail}");
+        let result = resolve_mentions(&input, &StubResolver);
+        assert_eq!(result, format!(":{name}:{tail}"));
+    }
+
+    #[test]
+    fn resolve_mentions_does_not_rewrite_non_snowflake_angle_tags() {
+        assert_eq!(resolve_mentions("<#include>", &StubResolver), "<#include>");
+        assert_eq!(resolve_mentions("<@&foo>", &StubResolver), "<@&foo>");
+        assert_eq!(
+            resolve_mentions("<@email@host>", &StubResolver),
+            "<@email@host>"
+        );
+        assert_eq!(resolve_mentions("<::>", &StubResolver), "<::>");
+        assert_eq!(resolve_mentions("<a:b:c>", &StubResolver), "<a:b:c>");
+    }
+
+    #[test]
+    fn discord_to_irc_protects_code_from_mentions_and_backslashes() {
+        assert_eq!(
+            discord_to_irc("`<@111>` `<:thumbsup:12345>`", &StubResolver),
+            vec!["`<@111>` `<:thumbsup:12345>`"]
+        );
+        assert_eq!(
+            discord_to_irc("<:foo__bar__:12345>", &StubResolver),
+            vec![":foo__bar__:"]
+        );
+        assert_eq!(markdown_to_irc("`\\\\`"), "`\\\\`");
+        assert_eq!(markdown_to_irc("`\\*`"), "`\\*`");
+        assert_eq!(markdown_to_irc("`foo\\` **bar**"), "`foo\\` \x02bar\x02");
+        assert_eq!(markdown_to_irc("``**bold**``"), "``**bold**``");
+        assert_eq!(
+            markdown_to_irc("```unclosed `**bold**`"),
+            "```unclosed `**bold**`"
+        );
+    }
+
+    #[test]
+    fn pua_characters_in_input_are_never_corrupted() {
+        let input = "\u{F0000}\u{F0001}\u{F0100}0\u{F0100} `code`";
+        assert_eq!(markdown_to_irc(input), input);
+    }
+
+    #[test]
+    fn single_line_code_block_and_ctcp_strip() {
+        assert_eq!(split_for_irc("```hello world```"), vec!["hello world"]);
+        assert_eq!(split_for_irc("```\n\ncode\n```"), vec!["code"]);
+        assert_eq!(
+            discord_to_irc("\x01VERSION\x01", &StubResolver),
+            vec!["VERSION"]
+        );
+    }
+
+    #[test]
+    fn nested_underscores_and_bare_underscore_runs() {
+        assert_eq!(markdown_to_irc("**_hello_**"), "\x02\x1dhello\x1d\x02");
+        assert_eq!(markdown_to_irc("___"), "___");
+        assert_eq!(markdown_to_irc("____"), "____");
+    }
+
+    #[test]
+    fn split_long_line_does_not_split_space_combining_grapheme() {
+        let input = format!("hello \u{0301}{}", "a".repeat(400));
+        let parts = split_long_line(&input, MAX_LINE_BYTES);
+        assert!(
+            !parts.iter().any(|p| p.starts_with('\u{0301}')),
+            "must not leave dangling combining mark: {parts:?}"
+        );
+    }
+
+    #[test]
+    fn escaped_backslash_at_nonzero_offset_before_inline_code() {
+        // At byte offset 3, `\\` escapes `\` (skip_until = 5, distinct from
+        // 3 * 2 = 6), so the following `` `**x**` `` is still recognized as a
+        // real code span.
+        assert_eq!(markdown_to_irc("abc\\\\`**x**`"), "abc\\`**x**`");
+        assert_eq!(markdown_to_irc("abc\\`**x**`"), "abc`\x02x\x02`");
+    }
+
+    #[test]
+    fn inline_code_with_embedded_triple_backticks_matches_single_close() {
+        assert_eq!(markdown_to_irc("`a ``` **b**`"), "`a ``` **b**`");
+    }
+
+    #[test]
+    fn split_long_line_leading_space_and_exact_boundary_space() {
+        // Leading space at byte 0 must not produce an empty first chunk.
+        let leading = format!(" {}", "a".repeat(401));
+        let parts = split_long_line(&leading, MAX_LINE_BYTES);
+        assert!(
+            !parts[0].is_empty(),
+            "leading space must not yield empty chunk: {parts:?}"
+        );
+        assert_eq!(parts[0].len(), MAX_LINE_BYTES);
+
+        // Exact boundary followed by space consumes the space cleanly.
+        let exact = format!("{} tail", "a".repeat(MAX_LINE_BYTES));
+        let parts2 = split_long_line(&exact, MAX_LINE_BYTES);
+        assert_eq!(parts2, vec!["a".repeat(MAX_LINE_BYTES), "tail".to_string()]);
     }
 }

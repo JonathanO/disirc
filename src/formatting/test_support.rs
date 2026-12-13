@@ -51,10 +51,13 @@ pub(crate) fn adversarial_unicode_no_spaces(max_atoms: usize) -> impl PrintableG
 pub(crate) fn oversized_grapheme_cluster(
     min_cluster_bytes: usize,
 ) -> impl PrintableGenerator<String> {
-    // "\u{1F468}\u{200D}" is 7 bytes, so this gives the requested size.
-    let joins = min_cluster_bytes / 7 + 2;
+    // "\u{1F468}\u{200D}" is 7 bytes plus the trailing 4-byte "\u{1F468}",
+    // so min_joins guarantees cluster.len() > min_cluster_bytes on every draw.
+    let min_joins = min_cluster_bytes / 7 + 1;
     hegel::tuples!(
-        gs::integers::<usize>().min_value(1).max_value(joins),
+        gs::integers::<usize>()
+            .min_value(min_joins)
+            .max_value(min_joins + 5),
         gs::integers::<usize>().max_value(3),
     )
     .map(|(n, pad)| {

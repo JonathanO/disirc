@@ -1,8 +1,8 @@
 //! Full IRC server-link connection loop for `UnrealIRCd` S2S.
 //!
-//! The public entry point is [`run_connection`]. It never returns — on link
-//! failure it emits `S2SEvent::LinkDown`, waits with full-jitter exponential
-//! backoff, and reconnects.
+//! The public entry point is [`run_connection`]. On link failure it emits
+//! `S2SEvent::LinkDown`, waits with full-jitter exponential backoff, and
+//! reconnects. It returns cleanly when the bridge closes `cmd_rx` or `event_tx`.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,7 @@ use crate::config::IrcConfig;
 
 use super::super::types::{S2SCommand, S2SEvent};
 use super::connect::{IrcReader, IrcWriter, connect};
+use super::framing::WriteError;
 use super::translation::{translate_inbound, translate_outbound};
 
 // ── Timing constants (overridden in tests) ─────────────────────────────────
@@ -49,6 +50,11 @@ impl SessionTimings {
 struct HandshakeResult {
     /// Whether the uplink advertised `MTAGS` — gates `@time=` tag emission.
     mtags_active: bool,
+    /// Whether the uplink advertised `BIGLINES` — extends outbound body limit to 16,382 bytes.
+    biglines_active: bool,
+    /// Uplink SID from `PROTOCTL SID=...`, if advertised.
+    #[allow(dead_code)]
+    uplink_sid: Option<String>,
 }
 
 // ── Public API ─────────────────────────────────────────────────────────────
@@ -73,18 +79,18 @@ pub(crate) fn backoff_delay(attempt: u32) -> Duration {
     backoff_delay_from(attempt, rand::random::<u64>())
 }
 
-/// Run the IRC connection forever, reconnecting on failure.
+/// Run the IRC connection, reconnecting on failure until shutdown.
 ///
 /// Connects to `config.uplink:config.port`, runs the `UnrealIRCd` S2S
 /// handshake, emits `S2SEvent::LinkUp`, then processes events until the link
 /// fails. On failure emits `S2SEvent::LinkDown` and reconnects after a
-/// full-jitter exponential backoff delay.
+/// full-jitter exponential backoff delay. Resets the backoff attempt counter
+/// after a link is established. Returns when `cmd_rx` or `event_tx` closes.
 pub async fn run_connection(
     config: &IrcConfig,
-    cmd_rx: mpsc::Receiver<S2SCommand>,
+    mut cmd_rx: mpsc::Receiver<S2SCommand>,
     event_tx: mpsc::Sender<S2SEvent>,
-) -> ! {
-    let mut cmd_rx = cmd_rx;
+) {
     let mut attempt: u32 = 0;
     loop {
         tracing::info!(
@@ -93,18 +99,18 @@ pub async fn run_connection(
             port = config.port,
             "Connecting to uplink"
         );
-        match run_once(config, &mut cmd_rx, &event_tx).await {
+        match run_once(config, &mut cmd_rx, &event_tx, &mut attempt).await {
             Ok(()) => {
-                tracing::info!("Link closed cleanly");
+                tracing::info!("IRC connection task shutting down cleanly");
+                return;
             }
             Err(e) => {
                 tracing::error!("Link error: {e:#}");
             }
         }
-        // Drop any S2SCommands queued while the link was down — the
-        // processing task will re-introduce its pseudoclients on the next LinkUp.
-        let dropped = std::iter::from_fn(|| cmd_rx.try_recv().ok()).count();
-        tracing::debug!(dropped, "Discarded queued commands after link loss");
+        if event_tx.is_closed() {
+            return;
+        }
 
         let delay = backoff_delay(attempt);
         tracing::info!(
@@ -112,18 +118,54 @@ pub async fn run_connection(
             delay_ms = delay.as_millis(),
             "Waiting before reconnect"
         );
-        tokio::time::sleep(delay).await;
+        // Drain any commands arriving while the link is down, and exit
+        // immediately if cmd_rx closes during backoff.
+        if !sleep_and_drain_commands(delay, &mut cmd_rx).await {
+            tracing::info!("IRC command channel closed during backoff; shutting down");
+            return;
+        }
         attempt = attempt.saturating_add(1);
+    }
+}
+
+/// Wait for `delay` while discarding incoming commands. Returns `false` if
+/// `cmd_rx` closes before the delay elapses.
+async fn sleep_and_drain_commands(
+    delay: Duration,
+    cmd_rx: &mut mpsc::Receiver<S2SCommand>,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    let mut dropped = 0usize;
+    loop {
+        tokio::select! {
+            () = &mut sleep => {
+                if dropped > 0 {
+                    tracing::debug!(dropped, "Discarded queued commands while link was down");
+                }
+                return true;
+            }
+            maybe_cmd = cmd_rx.recv() => {
+                if maybe_cmd.is_none() {
+                    return false;
+                }
+                dropped += 1;
+            }
+        }
     }
 }
 
 // ── Internal implementation ────────────────────────────────────────────────
 
 /// One full connection attempt: connect → handshake → session → error.
+///
+/// Resets `*attempt` to `0` once the handshake succeeds so that a future
+/// disconnect starts from the base backoff delay.
 async fn run_once(
     config: &IrcConfig,
     cmd_rx: &mut mpsc::Receiver<S2SCommand>,
     event_tx: &mpsc::Sender<S2SEvent>,
+    attempt: &mut u32,
 ) -> anyhow::Result<()> {
     let (mut reader, mut writer) = connect(
         &config.uplink,
@@ -138,7 +180,19 @@ async fn run_once(
         .await
         .context("Handshake failed")?;
 
-    let _ = event_tx.send(S2SEvent::LinkUp).await;
+    // Drain any commands left in cmd_rx from before the link came up so they
+    // cannot overtake the fresh LinkUp burst.
+    let stale = std::iter::from_fn(|| cmd_rx.try_recv().ok()).count();
+    if stale > 0 {
+        tracing::debug!(stale, "Discarded stale commands before LinkUp");
+    }
+
+    // Handshake succeeded; reset backoff for any future disconnect.
+    *attempt = 0;
+
+    if event_tx.send(S2SEvent::LinkUp).await.is_err() {
+        return Ok(());
+    }
 
     let result = run_session(
         reader,
@@ -163,7 +217,7 @@ async fn run_once(
 }
 
 /// Send our five-line S2S credential sequence to the uplink.
-async fn send_credentials(writer: &mut IrcWriter, config: &IrcConfig) -> std::io::Result<()> {
+async fn send_credentials(writer: &mut IrcWriter, config: &IrcConfig) -> Result<(), WriteError> {
     // 1. PASS :<link_password>
     writer
         .write_message(&IrcMessage {
@@ -204,6 +258,7 @@ async fn send_credentials(writer: &mut IrcWriter, config: &IrcConfig) -> std::io
                     "MLOCK".into(),
                     "EXTSWHOIS".into(),
                     "MTAGS".into(),
+                    "BIGLINES".into(),
                 ],
             },
         })
@@ -236,12 +291,24 @@ async fn send_credentials(writer: &mut IrcWriter, config: &IrcConfig) -> std::io
     Ok(())
 }
 
-/// Run the `UnrealIRCd` S2S handshake and return the negotiated capabilities.
+/// Run the `UnrealIRCd` S2S handshake with a timeout and return negotiated
+/// capabilities.
 ///
 /// Sends our credentials, then reads the uplink's credentials until `SERVER`
-/// is received. Returns `Err` (fatal misconfiguration) if the uplink sends the
-/// wrong password; returns `Err` if the uplink sends `ERROR`.
+/// arrives. Returns `Err` if the uplink sends the wrong password, sends
+/// `ERROR`, closes early, or times out.
 async fn do_handshake(
+    reader: &mut IrcReader,
+    writer: &mut IrcWriter,
+    config: &IrcConfig,
+) -> anyhow::Result<HandshakeResult> {
+    let timeout = Duration::from_secs(config.connect_timeout);
+    tokio::time::timeout(timeout, do_handshake_inner(reader, writer, config))
+        .await
+        .map_err(|_| anyhow::anyhow!("Handshake timed out after {}s", config.connect_timeout))?
+}
+
+async fn do_handshake_inner(
     reader: &mut IrcReader,
     writer: &mut IrcWriter,
     config: &IrcConfig,
@@ -251,6 +318,8 @@ async fn do_handshake(
         .context("Sending handshake credentials")?;
 
     let mut mtags_active = false;
+    let mut biglines_active = false;
+    let mut uplink_sid = None;
     let mut pass_seen = false;
 
     loop {
@@ -271,20 +340,33 @@ async fn do_handshake(
         match &msg.command {
             IrcCommand::Pass { password } => {
                 if *password != config.link_password {
-                    let _ = writer.write_raw("ERROR :Bad password\r\n").await;
+                    let err_msg = IrcMessage {
+                        tags: vec![],
+                        prefix: None,
+                        command: IrcCommand::Error {
+                            message: "Bad password".into(),
+                        },
+                    };
+                    let _ = writer.write_message(&err_msg).await;
                     anyhow::bail!("Uplink sent wrong link password — this is a misconfiguration");
                 }
                 pass_seen = true;
             }
             IrcCommand::Protoctl { tokens } => {
-                if tokens.iter().any(|t| t == "MTAGS") {
-                    mtags_active = true;
+                for token in tokens {
+                    if token == "MTAGS" {
+                        mtags_active = true;
+                    } else if token == "BIGLINES" {
+                        biglines_active = true;
+                    } else if let Some(sid) = token.strip_prefix("SID=") {
+                        uplink_sid = Some(sid.to_string());
+                    }
                 }
             }
-            // Either form of server introduction ends the handshake.
-            IrcCommand::Server { .. } | IrcCommand::Sid { .. } => {
+            // The direct uplink always introduces itself with SERVER.
+            IrcCommand::Server { .. } => {
                 if !pass_seen {
-                    anyhow::bail!("SERVER/SID received before PASS during handshake");
+                    anyhow::bail!("SERVER received before PASS during handshake");
                 }
                 break;
             }
@@ -293,9 +375,16 @@ async fn do_handshake(
             }
             IrcCommand::Ping { token } => {
                 // PING can arrive at any time; answer immediately.
-                let pong = format!(":{} PONG {} :{token}\r\n", config.sid, config.sid);
+                let pong = IrcMessage {
+                    tags: vec![],
+                    prefix: Some(config.sid.clone()),
+                    command: IrcCommand::Pong {
+                        server: config.sid.clone(),
+                        token: token.clone(),
+                    },
+                };
                 writer
-                    .write_raw(&pong)
+                    .write_message_with_biglines(&pong, biglines_active)
                     .await
                     .context("Writing PONG during handshake")?;
             }
@@ -305,7 +394,11 @@ async fn do_handshake(
         }
     }
 
-    Ok(HandshakeResult { mtags_active })
+    Ok(HandshakeResult {
+        mtags_active,
+        biglines_active,
+        uplink_sid,
+    })
 }
 
 /// Run the main session loop for a live link.
@@ -316,9 +409,6 @@ async fn do_handshake(
 /// - Inbound `PING` → immediate `PONG`.
 /// - Keepalive: send `PING` every `ping_interval`; bail if no `PONG` within
 ///   `pong_timeout`.
-///
-/// `ping_interval` and `pong_timeout` are parameterised so tests can use short
-/// values without sleeping for real.
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     mut reader: IrcReader,
@@ -334,6 +424,7 @@ async fn run_session(
     let pong_timeout = timings.pong_timeout;
 
     let mut ping_tick = tokio::time::interval(ping_interval);
+    ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick so we don't send a PING at t=0.
     ping_tick.tick().await;
 
@@ -364,14 +455,24 @@ async fn run_session(
 
                 match &msg.command {
                     IrcCommand::Ping { token } => {
-                        let pong = format!(":{our_sid} PONG {our_sid} :{token}\r\n");
-                        tracing::trace!(pong = %pong.trim(), "IRC → PONG");
-                        writer.write_raw(&pong).await.context("Writing PONG")?;
+                        let pong = IrcMessage {
+                            tags: vec![],
+                            prefix: Some(our_sid.to_string()),
+                            command: IrcCommand::Pong {
+                                server: our_sid.to_string(),
+                                token: token.clone(),
+                            },
+                        };
+                        tracing::trace!(pong = %pong, "IRC → PONG");
+                        writer
+                            .write_message_with_biglines(&pong, hs.biglines_active)
+                            .await
+                            .context("Writing PONG")?;
                     }
                     IrcCommand::Pong { token, .. } => {
                         tracing::trace!(token = %token, "IRC ← PONG");
                         // UnrealIRCd echoes the link_name as the PONG token,
-                        // not the SID we sent.  Accept either.
+                        // not the SID we sent. Accept either.
                         if waiting_for_pong
                             && (token == our_sid || token == our_link_name)
                         {
@@ -385,8 +486,10 @@ async fn run_session(
                         anyhow::bail!("ERROR from uplink: {message}");
                     }
                     _ => {
-                        if let Some(event) = translate_inbound(&msg) {
-                            let _ = event_tx.send(event).await;
+                        if let Some(event) = translate_inbound(&msg)
+                            && event_tx.send(event).await.is_err()
+                        {
+                            return Ok(());
                         }
                     }
                 }
@@ -397,26 +500,31 @@ async fn run_session(
                 match maybe_cmd {
                     None => return Ok(()), // channel closed = graceful shutdown
                     Some(cmd) => {
+                        let is_chat_message = matches!(cmd, S2SCommand::SendMessage { .. });
                         let ts = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .unwrap_or_default()
                             .as_secs();
-                        for msg in translate_outbound(&cmd, our_sid, hs.mtags_active, ts) {
-                            tracing::trace!(line = %msg, "IRC → outbound");
-                            // Every outbound field is cleaned or validated at its
-                            // source (spec 07), so a serialize error is a bug in
-                            // disirc.  write_message reports it as InvalidInput.
-                            // Ending the session is loud, and the reconnect
-                            // burst rebuilds the IRC state from the bridge's
-                            // state.  Dropping the message would leave the two
-                            // out of step without anyone noticing.
-                            if let Err(e) = writer.write_message(&msg).await {
-                                let context = if e.kind() == std::io::ErrorKind::InvalidInput {
-                                    "cannot serialize an outbound IRC message; this is a bug in disirc"
-                                } else {
-                                    "Write error"
-                                };
-                                return Err(e).context(context);
+                        let msg = translate_outbound(&cmd, our_sid, hs.mtags_active, ts);
+                        tracing::trace!(line = %msg, "IRC → outbound");
+                        match writer
+                            .write_message_with_biglines(&msg, hs.biglines_active)
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(WriteError::Serialize(e)) if is_chat_message => {
+                                tracing::error!(
+                                    error = %e,
+                                    "Dropping unserializable outbound IRC message"
+                                );
+                            }
+                            Err(WriteError::Serialize(e)) => {
+                                return Err(e).context(
+                                    "cannot serialize an outbound IRC control message; this is a bug in disirc",
+                                );
+                            }
+                            Err(WriteError::Io(e)) => {
+                                return Err(e).context("Write error");
                             }
                         }
                     }
@@ -425,13 +533,24 @@ async fn run_session(
 
             // Outgoing keepalive PING.
             _ = ping_tick.tick() => {
-                let ping = format!("PING :{our_sid}\r\n");
-                tracing::trace!(ping = %ping.trim(), "IRC → PING");
-                writer.write_raw(&ping).await.context("Writing PING")?;
-                waiting_for_pong = true;
-                pong_sleep
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + pong_timeout);
+                let ping = IrcMessage {
+                    tags: vec![],
+                    prefix: None,
+                    command: IrcCommand::Ping {
+                        token: our_sid.to_string(),
+                    },
+                };
+                tracing::trace!(ping = %ping, "IRC → PING");
+                writer
+                    .write_message_with_biglines(&ping, hs.biglines_active)
+                    .await
+                    .context("Writing PING")?;
+                if !waiting_for_pong {
+                    waiting_for_pong = true;
+                    pong_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + pong_timeout);
+                }
             }
 
             // PONG timeout.
@@ -545,8 +664,10 @@ mod tests {
             };
             let (_cmd_tx, mut cmd_rx) = mpsc::channel::<S2SCommand>(1);
             let (event_tx, _event_rx) = mpsc::channel::<S2SEvent>(1);
-            let result = run_once(&cfg, &mut cmd_rx, &event_tx).await;
+            let mut attempt = 3;
+            let result = run_once(&cfg, &mut cmd_rx, &event_tx, &mut attempt).await;
             assert!(result.is_err(), "expected connection error, got Ok");
+            assert_eq!(attempt, 3, "attempt must not reset on failed connect");
         })
         .await;
     }
@@ -734,6 +855,8 @@ mod tests {
     fn default_hs() -> HandshakeResult {
         HandshakeResult {
             mtags_active: false,
+            biglines_active: false,
+            uplink_sid: None,
         }
     }
 
@@ -851,11 +974,10 @@ mod tests {
         .await;
     }
 
-    /// Every outbound field is validated or generated before the session, so
-    /// a message that cannot be serialized is a bug.  The session ends with
-    /// an error that says so, and it writes nothing after the bad message.
+    /// An unserializable chat PRIVMSG is dropped without ending the session;
+    /// subsequent valid messages continue to flow.
     #[tokio::test]
-    async fn session_ends_on_unserializable_command() {
+    async fn session_drops_unserializable_privmsg_without_disconnecting() {
         within_deadline(async {
             let (client_r, client_w, uplink_r, uplink_w) = make_pair(65_536);
 
@@ -896,12 +1018,138 @@ mod tests {
             .await;
             drop(uplink_w);
 
-            let err = result.expect_err("a bad message must end the session");
+            assert!(result.is_ok(), "bad chat message must not end the session");
+            assert_eq!(
+                read_task.await.unwrap(),
+                vec![":002AAAAAA PRIVMSG #test :after".to_string()]
+            );
+        })
+        .await;
+    }
+
+    /// An unserializable state-changing control command is a bug in disirc
+    /// and ends the session so the reconnect burst re-syncs state.
+    #[tokio::test]
+    async fn session_ends_on_unserializable_control_command() {
+        within_deadline(async {
+            let (client_r, client_w, uplink_r, uplink_w) = make_pair(65_536);
+
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<S2SCommand>(4);
+            let (event_tx, _event_rx) = mpsc::channel::<S2SEvent>(4);
+
+            cmd_tx
+                .send(S2SCommand::JoinChannel {
+                    uid: "002AAAAAA".into(),
+                    channel: "#bad\0chan".into(),
+                    ts: 1_700_000_000,
+                })
+                .await
+                .unwrap();
+            cmd_tx
+                .send(S2SCommand::SendMessage {
+                    from_uid: "002AAAAAA".into(),
+                    target: "#test".into(),
+                    text: "after".into(),
+                    timestamp: None,
+                })
+                .await
+                .unwrap();
+            drop(cmd_tx);
+
+            let read_task = tokio::spawn(async move {
+                let mut reader = LineReader::new(uplink_r);
+                let mut lines = Vec::new();
+                while let Ok(Some(line)) = reader.next_line().await {
+                    lines.push(line);
+                }
+                lines
+            });
+
+            let result = run_session(
+                client_r,
+                client_w,
+                default_hs(),
+                &mut cmd_rx,
+                &event_tx,
+                "002",
+                "bridge.test",
+                SessionTimings::production(),
+            )
+            .await;
+            drop(uplink_w);
+
+            let err = result.expect_err("a bad control command must end the session");
             assert!(
                 format!("{err:#}").contains("this is a bug in disirc"),
                 "unexpected error: {err:#}"
             );
             assert_eq!(read_task.await.unwrap(), Vec::<String>::new());
+        })
+        .await;
+    }
+
+    /// Handshake times out when the uplink never completes SERVER.
+    #[tokio::test]
+    async fn handshake_times_out_on_stalled_uplink() {
+        let (mut client_r, mut client_w, _uplink_r, _uplink_w) = make_pair(65_536);
+        let cfg = IrcConfig {
+            connect_timeout: 1,
+            ..test_config()
+        };
+        let result = do_handshake(&mut client_r, &mut client_w, &cfg).await;
+        let err = result.err().expect("expected timeout error");
+        assert!(err.to_string().contains("timed out"), "got: {err}");
+    }
+
+    /// Handshake negotiates BIGLINES and records uplink SID, and does not
+    /// terminate early on a SID line before SERVER.
+    #[tokio::test]
+    async fn handshake_negotiates_biglines_and_waits_for_server() {
+        within_deadline(async {
+            let (mut client_r, mut client_w, uplink_r, mut uplink_w) = make_pair(65_536);
+
+            let server_task = tokio::spawn(async move {
+                let mut reader = LineReader::new(uplink_r);
+                let mut caps_line = String::new();
+                for i in 0..5 {
+                    let line = reader.next_line().await.unwrap().unwrap();
+                    if i == 2 {
+                        caps_line = line;
+                    }
+                }
+                uplink_w
+                    .write_all(
+                        b"PASS :hunter2\r\n\
+                          PROTOCTL SID=001 MTAGS BIGLINES\r\n\
+                          :001 SID leaf.net 2 003 :Leaf\r\n\
+                          SERVER irc.server.org 1 :IRC Server\r\n",
+                    )
+                    .await
+                    .unwrap();
+                caps_line
+            });
+
+            let result = do_handshake(&mut client_r, &mut client_w, &test_config())
+                .await
+                .unwrap();
+            let caps = server_task.await.unwrap();
+            assert!(caps.contains("BIGLINES"), "must advertise BIGLINES: {caps}");
+            assert!(result.mtags_active);
+            assert!(result.biglines_active);
+            assert_eq!(result.uplink_sid.as_deref(), Some("001"));
+        })
+        .await;
+    }
+
+    /// Closing `cmd_rx` during backoff exits `sleep_and_drain_commands` immediately.
+    #[tokio::test]
+    async fn sleep_and_drain_exits_when_cmd_rx_closes() {
+        within_deadline(async {
+            let (cmd_tx, mut cmd_rx) = mpsc::channel::<S2SCommand>(4);
+            cmd_tx.send(S2SCommand::BurstComplete).await.unwrap();
+            drop(cmd_tx);
+            let keep_going = sleep_and_drain_commands(Duration::from_secs(60), &mut cmd_rx).await;
+            assert!(!keep_going);
         })
         .await;
     }
@@ -1154,6 +1402,152 @@ mod tests {
                 }
                 other => panic!("expected UserIntroduced, got {other:?}"),
             }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sleep_and_drain_returns_true_after_delay_and_discards_commands() {
+        let (cmd_tx, mut cmd_rx) = mpsc::channel::<S2SCommand>(4);
+        cmd_tx.send(S2SCommand::BurstComplete).await.unwrap();
+        let keep_open = sleep_and_drain_commands(Duration::from_millis(20), &mut cmd_rx).await;
+        assert!(keep_open, "elapsed sleep with open cmd_rx must return true");
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "queued command should have been discarded during sleep"
+        );
+        drop(cmd_tx);
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn run_connection_drains_stale_commands_and_emits_link_up() {
+        use tokio::io::AsyncReadExt as _;
+        within_deadline(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.write_all(
+                    b"PASS :secret\r\n\
+                      PROTOCTL SID=001 MTAGS BIGLINES\r\n\
+                      SERVER irc.test 1 :Test\r\n",
+                )
+                .await
+                .unwrap();
+                // Keep socket open briefly until bridge closes on cmd_rx drop.
+                let mut buf = [0u8; 512];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = test_config();
+            cfg.uplink = "127.0.0.1".into();
+            cfg.port = port;
+            cfg.tls = false;
+            cfg.link_password = "secret".into();
+
+            let (cmd_tx, cmd_rx) = mpsc::channel::<S2SCommand>(4);
+            let (event_tx, mut event_rx) = mpsc::channel::<S2SEvent>(8);
+            // Queue one stale command before the link comes up.
+            cmd_tx.send(S2SCommand::BurstComplete).await.unwrap();
+
+            let conn = tokio::spawn(async move {
+                run_connection(&cfg, cmd_rx, event_tx).await;
+            });
+
+            let ev = event_rx.recv().await.expect("expected LinkUp");
+            assert_eq!(ev, S2SEvent::LinkUp);
+            assert!(
+                logs_contain("Discarded stale commands before LinkUp"),
+                "stale command should be logged as discarded"
+            );
+
+            drop(cmd_tx);
+            conn.await.unwrap();
+            server.await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[tracing_test::traced_test]
+    async fn run_connection_clean_handshake_without_stale_commands_does_not_log_discard() {
+        use tokio::io::AsyncReadExt as _;
+        within_deadline(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                sock.write_all(
+                    b"PASS :secret\r\n\
+                      PROTOCTL SID=001 MTAGS BIGLINES\r\n\
+                      SERVER irc.test 1 :Test\r\n",
+                )
+                .await
+                .unwrap();
+                let mut buf = [0u8; 512];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+
+            let mut cfg = test_config();
+            cfg.uplink = "127.0.0.1".into();
+            cfg.port = port;
+            cfg.tls = false;
+            cfg.link_password = "secret".into();
+
+            let (cmd_tx, cmd_rx) = mpsc::channel::<S2SCommand>(4);
+            let (event_tx, mut event_rx) = mpsc::channel::<S2SEvent>(8);
+
+            let conn = tokio::spawn(async move {
+                run_connection(&cfg, cmd_rx, event_tx).await;
+            });
+
+            assert_eq!(event_rx.recv().await, Some(S2SEvent::LinkUp));
+            assert!(
+                !logs_contain("Discarded stale commands before LinkUp"),
+                "empty queue must not log stale-command discard"
+            );
+
+            drop(cmd_tx);
+            conn.await.unwrap();
+            server.await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn run_connection_exits_when_cmd_rx_closes_during_backoff() {
+        within_deadline(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            // Accept one connection and close immediately (triggers backoff).
+            let server = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                drop(sock);
+            });
+
+            let mut cfg = test_config();
+            cfg.uplink = "127.0.0.1".into();
+            cfg.port = port;
+            cfg.tls = false;
+            cfg.link_password = "secret".into();
+
+            let (cmd_tx, cmd_rx) = mpsc::channel::<S2SCommand>(4);
+            let (event_tx, mut event_rx) = mpsc::channel::<S2SEvent>(8);
+            // Close cmd_tx so backoff exits immediately via sleep_and_drain_commands == false.
+            drop(cmd_tx);
+
+            run_connection(&cfg, cmd_rx, event_tx).await;
+            assert!(event_rx.try_recv().is_err());
+            server.await.unwrap();
         })
         .await;
     }

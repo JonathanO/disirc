@@ -39,13 +39,14 @@ pub enum S2SEvent {
     /// A new server was introduced to the network.
     ServerIntroduced { sid: String, name: String },
 
-    /// A server left the network. All users homed to it must be removed.
+    /// A server left the network (`SQUIT`). `sid` holds the server name or SID
+    /// received on the wire; all users homed to that server must be removed.
     ServerQuit { sid: String, reason: String },
 
-    /// A channel's full membership state was received (SJOIN burst).
+    /// A channel burst (`SJOIN`) was received.
     ///
-    /// Used for both burst-time full-channel SJOIN and post-burst single-member
-    /// SJOIN. The processing task updates its membership state from the member list.
+    /// Carries the channel name and creation timestamp so the bridge can use
+    /// the older timestamp when joining pseudoclients.
     ChannelBurst {
         channel: String,
         /// Channel creation timestamp.

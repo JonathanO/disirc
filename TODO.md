@@ -21,10 +21,10 @@ fix needs a failing Hegel property first, then a unit test, then the fix:
       removed from the self-message filter (echo loop); a changed
       `irc_channel` drops the channel; a shared webhook ID is removed
       (branch `fix/reload-self-filter`)
-- [ ] Config reload does not PART or QUIT pseudoclients from a removed
+- [x] Config reload does not PART or QUIT pseudoclients from a removed
       bridge's IRC channel, or from the old channel when `irc_channel`
-      changes (spec 06 "When a `[[bridge]]` entry is removed via config
-      reload"). Found while fixing the reload bug; not yet implemented.
+      changes (fixed: `reload_config` emits `PartChannel` for removed channels,
+      warns on and preserves non-reloadable fields, and logs an `INFO` summary).
 - [x] `IrcMessage::to_wire` does not reject CR, LF, or NUL in parameters
       (spec 07 says that it does). Also fixed here: `IrcMessage`'s
       `Display` panicked on an unserializable message (branch
@@ -38,27 +38,31 @@ fix needs a failing Hegel property first, then a unit test, then the fix:
 - [ ] Return serialize errors to the caller that can act on them: validated
       types for UIDs, nicks, and channel names in `S2SCommand`, so that an
       invalid command cannot be built, and the error surfaces in the bridge
-      before any state changes. Today an unserializable outbound message is
-      a bug that ends the IRC session (spec 07).
-- [ ] A multi-line DM sends only its first line to IRC:
-      `format_dm_to_irc` (`bridge/routing.rs`) keeps the first line from
-      `discord_to_irc` and drops the rest without telling the sender.
+      before any state changes. (Note: chat `SendMessage` serialize errors now
+      drop and log `ERROR`, while control command serialize errors reconnect.)
+- [x] A multi-line DM sends only its first line to IRC:
+      `format_dm_to_irc` (`bridge/routing.rs`) now returns all formatted lines
+      (`DmRouteResult::Relay { lines }`) and relays each line.
 - [x] `validate_no_duplicates` misses `#Foo`/`#foo` and `0123`/`123`, which
       `BridgeMap` treats as the same. Also done: `irc_channel` must be a
       legal channel name, and `irc.description`/`irc.link_password` must
       not contain CR, LF, or NUL (branch `fix/config-validation`)
-- [ ] Check these suspected bugs from the same review (not yet confirmed);
-      items marked "spec" need a spec decision first:
-  - `apply_irc_event` ignores `ServerQuit`, so users behind a netsplit stay
-    in the nick tables
-  - `split_for_irc` drops a line that starts with three backticks
-  - `resolve_mentions` rewrites text such as `<#include>`, and it runs before
-    code protection (spec 05 says code is protected first)
-  - literal private-use sentinel characters in user text are corrupted
-  - `sanitize_nick` can return a nick that starts with `-`
-  - the UID fallback in `resolve_nick` is not checked against nicks in use
-  - the webhook-failure fallback can send more than 2000 characters
-  - (spec) the plain-text path can ping roles with `<@&id>`
+- [x] Confirmed and fixed all suspected bugs from the review (plus full code
+      audit fixes):
+  - `apply_irc_event` handles `ServerIntroduced` and `ServerQuit` (`SQUIT` by
+    server name or SID) to remove netsplit users from nick tables
+  - `split_for_irc` handles single-line and multi-line triple-backtick code
+    blocks without dropping fence content
+  - `resolve_mentions` validates snowflakes/emoji names (`<#include>` stays
+    literal) and runs after code-span protection
+  - removed PUA sentinels in `discord_to_irc.rs` (literal PUA characters in
+    user text are preserved)
+  - `sanitize_nick` prefixes leading `-` with `d`
+  - `resolve_nick` checks the UID fallback against known nicks
+  - webhook-failure fallback truncates after `**[nick]** ` prefix and ZWSP
+    suppression so Discord never receives >2000 characters
+  - webhook, plain, and DM send paths set `allowed_mentions` to
+    `parse: ["users"]` (blocking role pings while allowing `<@user_id>` pings)
 - [ ] New property tests: `parse`/`to_wire` for all 20 `IrcCommand` variants,
       `translate_outbound`/`translate_inbound` mirror, `LineReader` model,
       `diff_bridges` algebra, `webhook_id_from_url` hosts, idle timeouts,
@@ -162,6 +166,7 @@ mutants spec 02 had documented as equivalent.
 | [specs/07-irc-message-types](specs/07-irc-message-types/TODO.md) | ✅ Implemented | — |
 | [specs/08-e2e-testing](specs/08-e2e-testing/TODO.md) | ✅ Implemented | L3 + L4 tests, CI workflows, DEVELOPING.md docs |
 | [specs/09-dm-bridging](specs/09-dm-bridging/TODO.md) | ✅ Implemented | PR #19 merged |
+| [specs/10-state-persistence](specs/10-state-persistence/TODO.md) | ✅ Implemented | PR #39 merged |
 
 ## Pending
 
@@ -205,7 +210,7 @@ mutants spec 02 had documented as equivalent.
 
 ## Bugs fixed during integration
 
-- Flaky L3 test `e2e_killed_pseudoclient_reintroduced` — the test injected a Discord message immediately after `wait_for_bridge_in_links`, but LINKS visibility only proves the *server* registered the link, not that the bridge reached `LinkPhase::Ready`. Messages arriving before Ready are dropped by design (netsplit semantics, `orchestrator.rs`), so the single-shot probe could vanish with no retry and the test timed out after 10s. Fixed with a `relay_probe_until_seen` helper that re-injects until the relay lands. Note: the same latent race remains at the other four `MessageReceived` injection sites in `tests/e2e_irc.rs`, which assert on nick or resolved-mention rather than message content
+- Flaky L3 tests in `tests/e2e_irc.rs` — replaced fixed `sleep(2s)` waits with observable `WHOIS` (`311`) and `NAMES` readiness checks, and verified burst, snapshot, and KILL reintroduction via `WHOIS` before injecting `MessageReceived` probes.
 - Panic on multibyte UID prefix — `translate_inbound` byte-sliced `prefix[..3]`; a prefix whose third byte fell inside a multibyte UTF-8 character (or a U+FFFD from lossy decoding) panicked and killed the IRC connection task. Fixed with `prefix.get(..3)` fallback + never-panics property test
 - Missing `GUILDS` gateway intent — Discord never sent `GUILD_CREATE`, so pseudoclients were never created via the normal burst path
 - Double nick prefix on plain IRC→Discord path — `relay.rs` and `send.rs` both prepended `**[nick]**`

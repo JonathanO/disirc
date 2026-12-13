@@ -33,10 +33,10 @@ Messages travel in both directions:
 - **Webhook support** — Each IRC user appears in Discord under their own nick, because disirc sets the webhook username. Every user therefore keeps a separate visual identity.
 - **Formatting conversion** — disirc converts Discord markdown to IRC control codes. It converts IRC control codes back to Discord markdown. This covers bold, italic, underline, code, and strikethrough.
 - **Mention resolution** — disirc converts Discord `<@user>`, `<#channel>`, and `<@&role>` mentions to readable names on IRC. It converts IRC `@nick` to a Discord mention. It also converts a leading `nick: `, which is the usual way to address a user on IRC.
-- **DM bridging** (you must enable it) — disirc forwards an IRC `/msg` to a pseudoclient as a Discord DM. It relays a Discord DM back to the addressed IRC user. The addressed user comes from the reply context or from a leading `nick: `.
+- **DM bridging** (enabled by default; disable with `pseudoclients.dm_bridging = false`) — disirc forwards an IRC `/msg` to a pseudoclient as a Discord DM. It relays a Discord DM back to the addressed IRC user. The addressed user comes from the reply context or from a leading `nick: `.
 - **Automatic reconnection** — If the S2S link fails, disirc reconnects. It uses exponential backoff with jitter. It keeps the pseudoclient state, so the next burst is immediate.
 - **Configuration reload** — You can add or remove a bridge mapping without a restart. Send SIGHUP, or use the control channel.
-- **Safety** — disirc suppresses `@everyone` and `@here` on every IRC-to-Discord path. It also inserts a zero-width space into IRC nicks, which stops Discord from sending a highlight.
+- **Safety** — disirc suppresses `@everyone`, `@here`, and role mentions on every IRC-to-Discord path (while allowing explicit user mentions). It also inserts a zero-width space into IRC nicks, which stops Discord from sending a highlight.
 
 ## Requirements
 
@@ -73,10 +73,10 @@ Messages travel in both directions:
 4. Invite the bot to your Discord server with this OAuth2 URL. Replace `YOUR_CLIENT_ID` with the Application ID from the Developer Portal:
 
    ```
-   https://discord.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&scope=bot&permissions=536874048
+   https://discord.com/oauth2/authorize?client_id=YOUR_CLIENT_ID&scope=bot&permissions=3072
    ```
 
-   This URL grants these permissions: View Channels, Send Messages, Read Message History, and Manage Webhooks.
+   This URL grants these permissions: View Channels and Send Messages.
 
 5. Copy and edit the configuration:
 

@@ -6,11 +6,10 @@
 
 ## Current project phase
 
-All v1 specs (01–07) are implemented with mutation testing complete. The project is in integration/hardening phase. Likely next work:
+All specs (01–10), including DM bridging and state persistence, are implemented. The project is in integration and hardening phase:
 
 - End-to-end integration testing with real IRC and Discord connections
-- Bug fixes discovered during integration (write a failing test first, then fix)
-- The deferred DM bridging spec (see TODO.md "Future specs")
+- Bug fixes discovered during integration and code audits (write a failing test first, then fix)
 - Performance profiling and optimization if needed
 
 ## Session continuity
@@ -176,7 +175,7 @@ cargo = "warn"
 Before marking a spec as Implemented in `SPECS.md`, run mutation testing scoped to the relevant module and address any surviving mutants:
 
 ```
-HEGEL_DEFAULT_PROFILE=mutants cargo mutants -p disirc -- <module-path>
+HEGEL_DEFAULT_PROFILE=mutants cargo mutants -p disirc --file <module-path>
 ```
 
 The `mutants` profile in `hegel.toml` makes the Hegel tests derandomized and turns off shrinking, so each mutant gets a stable result and a failing property stops at the first counterexample.
@@ -184,7 +183,7 @@ The `mutants` profile in `hegel.toml` makes the Hegel tests derandomized and tur
 On a local machine, limit the memory of each process. A mutant can make a loop run for ever and allocate without limit; one such mutant used 12 GB in two minutes. Run the command in a subshell, so that the limit does not stay on your shell:
 
 ```
-(ulimit -v 4000000; MALLOC_ARENA_MAX=2 HEGEL_DEFAULT_PROFILE=mutants cargo mutants -j 4 -p disirc -- <module-path>)
+(ulimit -v 4000000; MALLOC_ARENA_MAX=2 HEGEL_DEFAULT_PROFILE=mutants cargo mutants -j 4 -p disirc --file <module-path>)
 ```
 
 - `ulimit -v 4000000` limits each process to 4 GB of address space. A runaway test then fails to allocate and aborts. The limit applies to each process. The build and the tests need about 1.3 GB, so with `-j 4`, one runaway test and three normal ones use about 8 GB.
@@ -232,7 +231,7 @@ Most surviving mutants are **not** truly equivalent — they indicate real test 
 Commit at these natural boundaries — not before:
 
 1. **Spec approved** — after a spec has been written and reviewed, before any implementation begins. Message: `spec: add/update <spec-name>`.
-2. **Task complete** — after each individual implementation task passes `cargo test`, `cargo clippy -- -D warnings`, and `cargo fmt --check`. Message: `feat(<module>): <task description>`.
+2. **Task complete** — after each individual implementation task passes `cargo test`, `cargo clippy --all-targets -- -D warnings`, and `cargo fmt --check`. Message: `feat(<module>): <task description>`.
 3. **Spec implemented** — after all tasks for a spec are done and mutation testing is clean, mark the spec Implemented in `SPECS.md`. Message: `chore: mark <spec-name> as Implemented`.
 
 Valid commit message prefixes: `feat(<module>)`, `fix(<module>)`, `refactor(<module>)`, `chore(<scope>)`, `spec:`, `test(<module>)`.

@@ -24,9 +24,9 @@ Keep new items `pub(crate)`.
 | `src/config.rs` | Configuration file format (`Config`, `IrcConfig`, `BridgeEntry`, etc.) and validation. Read from `config.toml` at startup. Hot-reload support via `reload()` → `BridgeDiff`. |
 | `src/formatting/` | Bidirectional text transforms: Discord markdown ↔ IRC formatting codes, mention/emoji expansion, message splitting, truncation. No I/O. See below. |
 | `src/persist.rs` | State persistence: save and restore pseudoclient channel memberships, activity timestamps, and offline tracking across restarts. JSON file with atomic writes. |
-| `src/pseudoclients.rs` | Pseudoclient lifecycle and identity. Tracks Discord users as fake IRC clients; generates UID allocations, nick sanitisation, and builds the UnrealIRCd wire messages (UID/SJOIN/QUIT/PART) to introduce or remove them. |
+| `src/pseudoclients.rs` | Pseudoclient lifecycle and identity. Tracks Discord users as IRC pseudoclients, allocates UIDs, sanitises nicks, and builds protocol-agnostic `S2SCommand` values (`IntroduceUser`, `JoinChannel`, `QuitUser`, `PartChannel`, `ChangeNick`). |
 | `src/bridge/` | **Bridge processing layer.** Channel routing, state management, message relay, and the main event loop. No direct I/O; takes and returns protocol-agnostic types (`S2SCommand`, `DiscordCommand`). See below. |
-| `src/signal.rs` | OS signal handling (SIGTERM / Ctrl-C). `spawn_signal_handler()` returns an `mpsc::Receiver<ControlEvent>` that the bridge loop can `select!` on. |
+| `src/signal.rs` | Unix signal handling (`SIGHUP` for reload, `SIGTERM` / `SIGINT` for shutdown). `spawn_signal_handler()` installs handlers synchronously and returns an `mpsc::Receiver<ControlEvent>`. |
 | `src/irc/` | IRC abstraction layer — see below. |
 | `src/discord/` | Discord abstraction layer — see below. |
 
@@ -41,7 +41,7 @@ in `mod.rs`.
 | File | What it contains |
 |------|-----------------|
 | `src/formatting/mod.rs` | Shared IRC control character constants (`BOLD`, `ITALIC`, etc.), re-exports of the crate-visible API of both submodules (including the `DiscordResolver` / `IrcMentionResolver` traits, which are defined in the submodules), and cross-direction roundtrip property tests. |
-| `src/formatting/discord_to_irc.rs` | Discord→IRC transforms: `discord_to_irc` (top-level entry point), `resolve_mentions`, `markdown_to_irc`, `split_for_irc`. Private helpers for escape sentinels, code span protection, word boundary underscores, and paired marker conversion. All Discord→IRC tests and property tests. |
+| `src/formatting/discord_to_irc.rs` | Discord→IRC transforms: `discord_to_irc` (top-level entry point), `resolve_mentions`, `markdown_to_irc`, `split_for_irc`. Uses single-pass code-segment splitting and `Token { ch, literal }` tracking (no PUA sentinels) for escape handling, mention protection, word-boundary underscores, and paired marker conversion. All Discord→IRC tests and property tests. |
 | `src/formatting/irc_to_discord.rs` | IRC→Discord transforms: `irc_to_discord_formatting`, `convert_irc_mentions`, `convert_nick_colon_mention`, `ping_fix_nick`, `truncate_for_discord`, and the `IrcMentionResolver` trait. All IRC→Discord tests and property tests. |
 
 ---
@@ -83,12 +83,12 @@ protocol. The rest of the application communicates with it only through the
 
 | File | What it contains |
 |------|-----------------|
-| `src/irc/unreal/mod.rs` | Re-exports `run_connection` (the public entry point) and the wire types `IrcMessage` / `IrcCommand` for use by `pseudoclients.rs`. Declares all private submodules. |
-| `src/irc/unreal/irc_message.rs` | **Wire type definitions.** `IrcMessage` (tags + prefix + command), `IrcCommand` enum covering all commands used in the handshake and session (PASS, SERVER, SID, UID, SJOIN, PRIVMSG, PING, PONG, …), `UidParams`, `SjoinParams`. Parsing (`IrcMessage::parse`) and serialisation (`IrcMessage::to_wire`). |
-| `src/irc/unreal/framing.rs` | `LineReader<R>` / `LineWriter<W>` — generic async line framing over any `AsyncRead`/`AsyncWrite`. Strips `\r\n`, enforces the 4096-byte line limit, replaces invalid UTF-8. Used by the connection layer to turn a raw byte stream into `IrcMessage` values. |
-| `src/irc/unreal/connect.rs` | TCP/TLS connection factory: `connect(host, port, tls)` returns a `(IrcReader, IrcWriter)` pair. Uses `tokio-rustls` with a permissive `ServerCertVerifier` (`AcceptAnyCert`) because IRC uplinks commonly use self-signed certificates; the link password is the actual authentication mechanism. |
-| `src/irc/unreal/connection.rs` | **Main connection loop.** `run_connection` — never returns; handles connect → handshake → session → reconnect with full-jitter exponential backoff. `do_handshake` — sends credentials, reads the uplink introduction, records the MTAGS capability. `run_session` — `tokio::select!` loop: inbound lines → `S2SEvent`, outbound `S2SCommand` → wire writes, keepalive PING/PONG. |
-| `src/irc/unreal/translation.rs` | `translate_inbound(IrcMessage) → Option<S2SEvent>` and `translate_outbound(S2SCommand, …) → Vec<IrcMessage>`. The only place where UnrealIRCd wire types are converted to/from the protocol-agnostic boundary. |
+| `src/irc/unreal/mod.rs` | Re-exports `run_connection` (the public entry point). Declares all private submodules (`IrcMessage` / `IrcCommand` are re-exported under `#[cfg(test)]` only). |
+| `src/irc/unreal/irc_message.rs` | **Wire type definitions.** `IrcMessage` (tags + prefix + command), `IrcCommand` enum covering all commands used in the handshake and session (PASS, SERVER, SID, UID, SJOIN, PRIVMSG, PING, PONG, SVSNICK, …), `UidParams`, `SjoinParams`. Parsing (`IrcMessage::parse`) and serialisation (`to_wire` / `to_wire_with_biglines`). |
+| `src/irc/unreal/framing.rs` | `LineReader<R>` / `LineWriter<W>` — cancel-safe, memory-bounded async line framing over any `AsyncRead`/`AsyncWrite`. Strips `\r\n`, enforces the 24,576-byte `MTAGS` + `BIGLINES` incoming limit, replaces invalid UTF-8, and returns typed `WriteError`. |
+| `src/irc/unreal/connect.rs` | TCP/TLS connection factory: `connect(host, port, tls, timeout)` returns a `(IrcReader, IrcWriter)` pair. Uses `tokio-rustls` with explicit `aws-lc-rs` provider and `AcceptAnyCert` (verifies TLS 1.2/1.3 signatures while accepting self-signed uplink certs). |
+| `src/irc/unreal/connection.rs` | **Main connection loop.** `run_connection` handles connect → handshake → session → reconnect with full-jitter exponential backoff and exits cleanly when channels close. `do_handshake` is bounded by `connect_timeout` and records `MTAGS`, `BIGLINES`, and `uplink_sid`. `run_session` runs the `tokio::select!` loop with keepalive PING/PONG and per-message vs. control `SerializeError` handling. |
+| `src/irc/unreal/translation.rs` | `translate_inbound(&IrcMessage) → Option<S2SEvent>` and `translate_outbound(&S2SCommand, …) → IrcMessage`. The only place where UnrealIRCd wire types are converted to/from the protocol-agnostic boundary. |
 
 ---
 
@@ -147,12 +147,15 @@ boundary; all outbound commands flow through `DiscordCommand`.
 
 Two send paths with automatic fallback:
 
-- **Webhook path** (preferred): parses webhook URL via `webhook_id_from_url()`,
-  calls `Webhook::from_url` → `webhook.execute()`. Username sanitised to 2–32
-  chars. Mentions suppressed via `CreateAllowedMentions::new()`.
-- **Plain path** (fallback when no webhook configured): uses
-  `ChannelId::send_message()`. Nick prepended as `**[nick]**`. Both nick and
-  text pass through `suppress_mentions()` to inject zero-width spaces after `@`.
+- **Webhook path** (preferred): parses `(webhook_id, token)` directly via
+  `parse_webhook_url()` and executes `http.execute_webhook(...)` (no extra
+  `GET`). Username sanitised to at most 32 chars with forbidden substrings
+  broken. Uses `CreateAllowedMentions::new().all_users(true)` and falls back to
+  plain send on error.
+- **Plain path** (fallback when no webhook configured or webhook fails): uses
+  `ChannelId::send_message()` with `CreateAllowedMentions::new().all_users(true)`.
+  Nick prepended as `**[nick]**`. Text passes through `suppress_mentions()`
+  before 2,000-char truncation.
 
 ### Testing seams
 
@@ -175,6 +178,6 @@ The architecture is designed for testability without a live Discord connection:
 |------|-----------------|
 | `src/discord/mod.rs` | Re-exports `DiscordCommand`, `DiscordEvent`, `DiscordPresence`, `MemberInfo` (public) and `webhook_id_from_url` (crate-internal). Declares `connection`, `handler`, `send`, and `types` submodules. |
 | `src/discord/types.rs` | **Boundary types.** `DiscordEvent` — events emitted from the Discord handler to the bridge loop (messages, member snapshots, presence updates, member add/remove). `DiscordCommand` — commands sent from the bridge loop to the Discord send task (send message, reload bridges). `DiscordPresence` — online/idle/dnd/offline enum. `MemberInfo` — per-member snapshot data. `webhook_id_from_url` — extracts the webhook ID from a Discord webhook URL. |
-| `src/discord/connection.rs` | `run_discord` — the public entry point. Creates the serenity `Client` with the gateway handler, spawns the webhook send task, and runs the gateway event loop. Never returns. Manages `self_filter` (webhook ID set for loop prevention) and `channel_ids` (bridged channel set). |
+| `src/discord/connection.rs` | `run_discord` — the public entry point. Creates the serenity `Client` with the gateway handler, runs `client.start()` and `process_discord_commands` together in `tokio::select!`, and returns `anyhow::Result<()>`. Manages `self_filter` and `channel_ids`. |
 | `src/discord/handler.rs` | `DiscordHandler` — implements serenity's `EventHandler` trait. Converts gateway events (`message`, `guild_create`, `guild_member_addition`, `guild_member_removal`, `presence_update`) into `DiscordEvent` values sent to the bridge loop via `mpsc`. Builds `MemberSnapshot` events from guild data. Pure helper functions are extracted and unit tested separately. |
 | `src/discord/send.rs` | `send_discord_message` — executes a single `DiscordCommand::SendMessage` via webhook or plain channel send. `process_discord_commands` — async loop receiving `DiscordCommand` values from the bridge loop. `apply_reload` — updates channel ID and webhook ID filter sets on bridge config reload. `snapshot_from_cache` — emits `MemberSnapshot` events for newly added bridges using serenity's cache. |

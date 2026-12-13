@@ -80,7 +80,7 @@ cargo test -- --include-ignored
 Clippy is configured with pedantic and cargo lint groups in `Cargo.toml` under `[lints.clippy]`. Run with warnings as errors:
 
 ```sh
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
 
 ### Formatting
@@ -104,7 +104,7 @@ All four checks must pass before any commit:
 
 ```sh
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 cargo deny check
 ```
@@ -123,20 +123,20 @@ This runs automatically on every `git commit`. `cargo deny` is excluded from the
 
 ## Mutation testing
 
-[cargo-mutants](https://github.com/llogiq/mutagen) systematically modifies your code and checks that at least one test fails for each mutation. This catches gaps where tests pass but don't actually verify behaviour.
+[cargo-mutants](https://github.com/sourcefrog/cargo-mutants) systematically modifies your code and checks that at least one test fails for each mutation. This catches gaps where tests pass but do not verify behaviour.
 
 ### Run mutation tests for a specific module
 
 ```sh
-cargo mutants --file src/bridge.rs
-cargo mutants --file src/formatting.rs
-cargo mutants --file src/pseudoclients.rs
+HEGEL_DEFAULT_PROFILE=mutants cargo mutants --file src/bridge/orchestrator.rs
+HEGEL_DEFAULT_PROFILE=mutants cargo mutants --file src/formatting/discord_to_irc.rs
+HEGEL_DEFAULT_PROFILE=mutants cargo mutants --file src/pseudoclients.rs
 ```
 
 ### Run mutation tests for the whole crate
 
 ```sh
-cargo mutants
+HEGEL_DEFAULT_PROFILE=mutants cargo mutants
 ```
 
 > **Note:** Mutation testing is slow (minutes to hours depending on crate size). Scoping to a single file is recommended during development.
@@ -154,14 +154,14 @@ Missed mutants should be investigated. If they represent real test gaps, write t
 Before marking a spec as Implemented in `SPECS.md`, mutation testing must pass with zero missed mutants that represent real test gaps:
 
 ```sh
-cargo mutants --file src/<module>.rs
+HEGEL_DEFAULT_PROFILE=mutants cargo mutants --file src/<module>.rs
 ```
 
 See `CLAUDE.md` section "Closing out a spec" for the full policy.
 
 ## Local development with UnrealIRCd
 
-For manual testing during development, you can run UnrealIRCd in Docker and connect the bridge to it. This uses the same test config as the L3 tests.
+For manual testing during development, you can run UnrealIRCd in Docker and connect the bridge to it. Mount `tests/fixtures/unrealircd.conf` into the container (the pre-built image does not bake in a config file).
 
 ### Start UnrealIRCd
 
@@ -169,6 +169,7 @@ For manual testing during development, you can run UnrealIRCd in Docker and conn
 docker run -d --name unrealircd \
   -p 6667:6667 \
   -p 6900:6900 \
+  -v "$(pwd)/tests/fixtures/unrealircd.conf:/home/ircd/unrealircd/conf/unrealircd.conf" \
   ghcr.io/jonathano/disirc-unrealircd-test:latest
 ```
 
@@ -197,10 +198,10 @@ sid = "002"
 
 [pseudoclients]
 ident = "discord"
+# dm_bridging = true
 
 [formatting]
 # irc_nick_colon_mention = true
-# dm_bridging = false
 
 [[bridge]]
 discord_channel_id = "YOUR_CHANNEL_ID"
@@ -226,7 +227,7 @@ From your IRC client:
 /links
 ```
 
-You should see both `irc.test.net` and `bridge.test.net`. If only `irc.test.net` appears, the bridge hasn't connected or the handshake failed — check the bridge logs.
+You should see both `irc.test.net` and `bridge.test.net`. If only `irc.test.net` appears, the bridge has not connected or the handshake failed — check the bridge logs.
 
 ### Stop and clean up
 
@@ -236,17 +237,17 @@ docker stop unrealircd && docker rm unrealircd
 
 ### Custom UnrealIRCd config
 
-The default config is baked into the Docker image. To use a custom config (e.g. to add more channels or link blocks), mount it:
+To use a custom config (for example, to add more channels or link blocks), mount your own file at `/home/ircd/unrealircd/conf/unrealircd.conf` without `:ro`:
 
 ```sh
 docker run -d --name unrealircd \
   -p 6667:6667 \
   -p 6900:6900 \
-  -v $(pwd)/tests/fixtures/unrealircd.conf:/home/ircd/unrealircd/conf/unrealircd.conf:ro \
+  -v "$(pwd)/my-unrealircd.conf:/home/ircd/unrealircd/conf/unrealircd.conf" \
   ghcr.io/jonathano/disirc-unrealircd-test:latest
 ```
 
-> **Note:** The image runs `chown` on the conf directory at startup, so bind-mounted configs work correctly.
+> **Note:** The container entrypoint runs `chown` on the `conf/` directory at startup, so a read-only (`:ro`) mount fails.
 
 ## End-to-end tests
 

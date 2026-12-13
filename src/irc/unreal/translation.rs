@@ -8,9 +8,26 @@ use crate::irc::types::{S2SCommand, S2SEvent};
 /// Returns `None` if the tag is absent, malformed, or out of range.
 fn parse_time_tag(tags: &[(String, Option<String>)]) -> Option<Timestamp> {
     tags.iter()
-        .find(|(k, _)| k == "time")
+        .rfind(|(k, _)| k == "time")
         .and_then(|(_, v)| v.as_deref())
         .and_then(|s| s.parse::<Timestamp>().ok())
+}
+
+/// Return the message source prefix when present and non-empty.
+///
+/// Logs a warning and returns `None` when a command that requires a source
+/// arrives without one.
+fn require_prefix<'a>(msg: &'a IrcMessage, command: &'static str) -> Option<&'a str> {
+    match msg.prefix.as_deref() {
+        Some(p) if !p.is_empty() => Some(p),
+        _ => {
+            tracing::warn!(
+                command,
+                "ignoring inbound IRC command with missing source prefix"
+            );
+            None
+        }
+    }
 }
 
 /// Translate an inbound `IrcMessage` into an `S2SEvent`.
@@ -28,42 +45,68 @@ pub(crate) fn translate_inbound(msg: &IrcMessage) -> Option<S2SEvent> {
 
     match &msg.command {
         IrcCommand::Uid(p) => {
+            let src = require_prefix(msg, "UID")?;
             // The prefix is normally the introducing server's 3-char SID, but
-            // it is remote input: byte offset 3 may fall inside a multibyte
-            // character, so a plain `prefix[..3]` slice could panic.
-            let server_sid = prefix.get(..3).unwrap_or(prefix).to_owned();
+            // remote servers may send a server name containing '.'. In that
+            // case, extract the 3-char SID from the UID itself. Guard byte
+            // slicing with `.get(..3)` so multibyte prefixes never panic.
+            let server_sid = if src.contains('.') {
+                p.uid.get(..3).unwrap_or(src)
+            } else {
+                src.get(..3).unwrap_or(src)
+            }
+            .to_owned();
+            let host = if p.vhost != "*" {
+                p.vhost.clone()
+            } else if p.cloaked_host != "*" {
+                p.cloaked_host.clone()
+            } else {
+                p.host.clone()
+            };
             Some(S2SEvent::UserIntroduced {
                 uid: p.uid.clone(),
                 nick: p.nick.clone(),
                 ident: p.ident.clone(),
-                host: p.host.clone(),
+                host,
                 server_sid,
                 realname: p.realname.clone(),
             })
         }
 
-        IrcCommand::Nick { new_nick, .. } => Some(S2SEvent::UserNickChanged {
-            uid: prefix.to_owned(),
-            new_nick: new_nick.clone(),
-        }),
+        IrcCommand::Nick { new_nick, .. } => {
+            let src = require_prefix(msg, "NICK")?;
+            Some(S2SEvent::UserNickChanged {
+                uid: src.to_owned(),
+                new_nick: new_nick.clone(),
+            })
+        }
 
         IrcCommand::Quit { reason } => {
-            Some(S2SEvent::UserQuit { uid: prefix.to_owned(), reason: reason.clone() })
+            let src = require_prefix(msg, "QUIT")?;
+            Some(S2SEvent::UserQuit {
+                uid: src.to_owned(),
+                reason: reason.clone(),
+            })
         }
 
-        IrcCommand::Sid { name, sid, .. } => {
-            Some(S2SEvent::ServerIntroduced { sid: sid.clone(), name: name.clone() })
-        }
-
-        IrcCommand::Sjoin(p) => {
-            Some(S2SEvent::ChannelBurst { channel: p.channel.clone(), ts: p.timestamp })
-        }
-
-        IrcCommand::Part { channel, reason } => Some(S2SEvent::UserParted {
-            uid: prefix.to_owned(),
-            channel: channel.clone(),
-            reason: reason.clone(),
+        IrcCommand::Sid { name, sid, .. } => Some(S2SEvent::ServerIntroduced {
+            sid: sid.clone(),
+            name: name.clone(),
         }),
+
+        IrcCommand::Sjoin(p) => Some(S2SEvent::ChannelBurst {
+            channel: p.channel.clone(),
+            ts: p.timestamp,
+        }),
+
+        IrcCommand::Part { channel, reason } => {
+            let src = require_prefix(msg, "PART")?;
+            Some(S2SEvent::UserParted {
+                uid: src.to_owned(),
+                channel: channel.clone(),
+                reason: reason.clone(),
+            })
+        }
 
         IrcCommand::Kill { target, reason } => Some(S2SEvent::UserKilled {
             uid: target.clone(),
@@ -81,28 +124,44 @@ pub(crate) fn translate_inbound(msg: &IrcMessage) -> Option<S2SEvent> {
             reason: reason.clone().unwrap_or_default(),
         }),
 
-        IrcCommand::Privmsg { target, text } => Some(S2SEvent::MessageReceived {
-            from_uid: prefix.to_owned(),
-            target: target.clone(),
-            text: text.clone(),
-            timestamp: parse_time_tag(&msg.tags),
-        }),
+        IrcCommand::Privmsg { target, text } => {
+            let src = require_prefix(msg, "PRIVMSG")?;
+            Some(S2SEvent::MessageReceived {
+                from_uid: src.to_owned(),
+                target: target.clone(),
+                text: text.clone(),
+                timestamp: parse_time_tag(&msg.tags),
+            })
+        }
 
-        IrcCommand::Notice { target, text } => Some(S2SEvent::NoticeReceived {
-            from_uid: prefix.to_owned(),
-            target: target.clone(),
-            text: text.clone(),
-        }),
+        IrcCommand::Notice { target, text } => {
+            let src = require_prefix(msg, "NOTICE")?;
+            Some(S2SEvent::NoticeReceived {
+                from_uid: src.to_owned(),
+                target: target.clone(),
+                text: text.clone(),
+            })
+        }
 
         IrcCommand::Away { reason } => {
+            let src = require_prefix(msg, "AWAY")?;
             if let Some(r) = reason {
-                Some(S2SEvent::AwaySet { uid: prefix.to_owned(), reason: r.clone() })
+                Some(S2SEvent::AwaySet {
+                    uid: src.to_owned(),
+                    reason: r.clone(),
+                })
             } else {
-                Some(S2SEvent::AwayCleared { uid: prefix.to_owned() })
+                Some(S2SEvent::AwayCleared {
+                    uid: src.to_owned(),
+                })
             }
         }
 
-        IrcCommand::Svsnick { target_uid, new_nick } => Some(S2SEvent::NickForced {
+        IrcCommand::Svsnick {
+            target_uid,
+            new_nick,
+            ..
+        } => Some(S2SEvent::NickForced {
             uid: target_uid.clone(),
             new_nick: new_nick.clone(),
         }),
@@ -110,15 +169,17 @@ pub(crate) fn translate_inbound(msg: &IrcMessage) -> Option<S2SEvent> {
         IrcCommand::Eos => Some(S2SEvent::BurstComplete),
 
         // SQUIT is not a typed variant; handle it from the Raw fallthrough.
-        IrcCommand::Raw { command, params } if command == "SQUIT" => {
-            if params.len() >= 2 {
-                Some(S2SEvent::ServerQuit {
-                    sid: params[0].clone(),
-                    reason: params.last().cloned().unwrap_or_default(),
-                })
+        IrcCommand::Raw { command, params } if command.eq_ignore_ascii_case("SQUIT") => {
+            let target = params.first()?;
+            let reason = if params.len() >= 2 {
+                params.last().cloned().unwrap_or_default()
             } else {
-                None
-            }
+                String::new()
+            };
+            Some(S2SEvent::ServerQuit {
+                sid: target.clone(),
+                reason,
+            })
         }
 
         // Handled internally by the connection loop before reaching here;
@@ -150,7 +211,7 @@ const VIRTHOST: &str = "*";
 const CLOAKEDHOST: &str = "*";
 const IP: &str = "*";
 
-/// Translate an outbound `S2SCommand` into one or more `IrcMessage` values.
+/// Translate an outbound `S2SCommand` into an `IrcMessage`.
 ///
 /// - `our_sid`: the SID configured for this bridge server.
 /// - `mtags_active`: whether `@time=` tags should be emitted on `SendMessage`.
@@ -160,7 +221,7 @@ pub(crate) fn translate_outbound(
     our_sid: &str,
     mtags_active: bool,
     now_ts: u64,
-) -> Vec<IrcMessage> {
+) -> IrcMessage {
     match cmd {
         S2SCommand::IntroduceUser {
             uid,
@@ -168,64 +229,56 @@ pub(crate) fn translate_outbound(
             ident,
             host,
             realname,
-        } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(our_sid.to_owned()),
-                command: IrcCommand::Uid(UidParams {
-                    nick: nick.clone(),
-                    hop_count: HOP_COUNT,
-                    timestamp: now_ts,
-                    ident: ident.clone(),
-                    host: host.clone(),
-                    uid: uid.clone(),
-                    services_stamp: SERVICESTAMP.to_owned(),
-                    umodes: UMODES.to_owned(),
-                    vhost: VIRTHOST.to_owned(),
-                    cloaked_host: CLOAKEDHOST.to_owned(),
-                    ip: IP.to_owned(),
-                    realname: realname.clone(),
-                }),
-            }]
-        }
+        } => IrcMessage {
+            tags: vec![],
+            prefix: Some(our_sid.to_owned()),
+            command: IrcCommand::Uid(UidParams {
+                nick: nick.clone(),
+                hop_count: HOP_COUNT,
+                timestamp: now_ts,
+                ident: ident.clone(),
+                host: host.clone(),
+                uid: uid.clone(),
+                services_stamp: SERVICESTAMP.to_owned(),
+                umodes: UMODES.to_owned(),
+                vhost: VIRTHOST.to_owned(),
+                cloaked_host: CLOAKEDHOST.to_owned(),
+                ip: IP.to_owned(),
+                realname: realname.clone(),
+            }),
+        },
 
-        S2SCommand::JoinChannel { uid, channel, ts } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(our_sid.to_owned()),
-                command: IrcCommand::Sjoin(SjoinParams {
-                    timestamp: *ts,
-                    channel: channel.clone(),
-                    modes: "+".to_owned(),
-                    members: vec![uid.clone()],
-                }),
-            }]
-        }
+        S2SCommand::JoinChannel { uid, channel, ts } => IrcMessage {
+            tags: vec![],
+            prefix: Some(our_sid.to_owned()),
+            command: IrcCommand::Sjoin(SjoinParams {
+                timestamp: *ts,
+                channel: channel.clone(),
+                modes: "+".to_owned(),
+                members: vec![uid.clone()],
+            }),
+        },
 
-        S2SCommand::QuitUser { uid, reason } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(uid.clone()),
-                command: IrcCommand::Quit {
-                    reason: reason.clone(),
-                },
-            }]
-        }
+        S2SCommand::QuitUser { uid, reason } => IrcMessage {
+            tags: vec![],
+            prefix: Some(uid.clone()),
+            command: IrcCommand::Quit {
+                reason: reason.clone(),
+            },
+        },
 
         S2SCommand::PartChannel {
             uid,
             channel,
             reason,
-        } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(uid.clone()),
-                command: IrcCommand::Part {
-                    channel: channel.clone(),
-                    reason: reason.clone(),
-                },
-            }]
-        }
+        } => IrcMessage {
+            tags: vec![],
+            prefix: Some(uid.clone()),
+            command: IrcCommand::Part {
+                channel: channel.clone(),
+                reason: reason.clone(),
+            },
+        },
 
         S2SCommand::SendMessage {
             from_uid,
@@ -247,52 +300,44 @@ pub(crate) fn translate_outbound(
             } else {
                 vec![]
             };
-            vec![IrcMessage {
+            IrcMessage {
                 tags,
                 prefix: Some(from_uid.clone()),
                 command: IrcCommand::Privmsg {
                     target: target.clone(),
                     text: text.clone(),
                 },
-            }]
+            }
         }
 
-        S2SCommand::ChangeNick { uid, new_nick } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(uid.clone()),
-                command: IrcCommand::Nick {
-                    new_nick: new_nick.clone(),
-                    timestamp: now_ts,
-                },
-            }]
-        }
+        S2SCommand::ChangeNick { uid, new_nick } => IrcMessage {
+            tags: vec![],
+            prefix: Some(uid.clone()),
+            command: IrcCommand::Nick {
+                new_nick: new_nick.clone(),
+                timestamp: now_ts,
+            },
+        },
 
-        S2SCommand::SetAway { uid, reason } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(uid.clone()),
-                command: IrcCommand::Away {
-                    reason: Some(reason.clone()),
-                },
-            }]
-        }
+        S2SCommand::SetAway { uid, reason } => IrcMessage {
+            tags: vec![],
+            prefix: Some(uid.clone()),
+            command: IrcCommand::Away {
+                reason: Some(reason.clone()),
+            },
+        },
 
-        S2SCommand::ClearAway { uid } => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(uid.clone()),
-                command: IrcCommand::Away { reason: None },
-            }]
-        }
+        S2SCommand::ClearAway { uid } => IrcMessage {
+            tags: vec![],
+            prefix: Some(uid.clone()),
+            command: IrcCommand::Away { reason: None },
+        },
 
-        S2SCommand::BurstComplete => {
-            vec![IrcMessage {
-                tags: vec![],
-                prefix: Some(our_sid.to_owned()),
-                command: IrcCommand::Eos,
-            }]
-        }
+        S2SCommand::BurstComplete => IrcMessage {
+            tags: vec![],
+            prefix: Some(our_sid.to_owned()),
+            command: IrcCommand::Eos,
+        },
     }
 }
 
@@ -478,7 +523,7 @@ mod tests {
             prefix: Some(SID.into()),
             command: IrcCommand::Raw {
                 command: "SQUIT".into(),
-                params: vec!["DEF".into()], // missing reason
+                params: vec![],
             },
         };
         assert!(translate_inbound(&msg).is_none());
@@ -747,6 +792,7 @@ mod tests {
             command: IrcCommand::Svsnick {
                 target_uid: UID.into(),
                 new_nick: "Alice_".into(),
+                timestamp: Some(1_700_000_000),
             },
         };
         assert_eq!(
@@ -815,9 +861,8 @@ mod tests {
             host: "Alice.discord.invalid".into(),
             realname: "Alice Smith".into(),
         };
-        let msgs = translate_outbound(&cmd, SID, false, 1_700_000_000);
-        assert_eq!(msgs.len(), 1);
-        let IrcCommand::Uid(ref p) = msgs[0].command else {
+        let msg = translate_outbound(&cmd, SID, false, 1_700_000_000);
+        let IrcCommand::Uid(ref p) = msg.command else {
             panic!()
         };
         assert_eq!(p.uid, UID);
@@ -833,7 +878,7 @@ mod tests {
         assert_eq!(p.cloaked_host, "*");
         assert_eq!(p.ip, "*");
         assert_eq!(p.timestamp, 1_700_000_000);
-        assert_eq!(msgs[0].prefix, Some(SID.into()));
+        assert_eq!(msg.prefix, Some(SID.into()));
     }
 
     // -----------------------------------------------------------------------
@@ -847,15 +892,14 @@ mod tests {
             channel: "#general".into(),
             ts: 1_700_000_000,
         };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
-        assert_eq!(msgs.len(), 1);
-        let IrcCommand::Sjoin(ref p) = msgs[0].command else {
+        let msg = translate_outbound(&cmd, SID, false, 0);
+        let IrcCommand::Sjoin(ref p) = msg.command else {
             panic!()
         };
         assert_eq!(p.channel, "#general");
         assert_eq!(p.timestamp, 1_700_000_000);
         assert_eq!(p.members, vec![UID]);
-        assert_eq!(msgs[0].prefix, Some(SID.into()));
+        assert_eq!(msg.prefix, Some(SID.into()));
     }
 
     // -----------------------------------------------------------------------
@@ -868,13 +912,12 @@ mod tests {
             uid: UID.into(),
             reason: "Gone".into(),
         };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
-        assert_eq!(msgs.len(), 1);
-        let IrcCommand::Quit { ref reason } = msgs[0].command else {
+        let msg = translate_outbound(&cmd, SID, false, 0);
+        let IrcCommand::Quit { ref reason } = msg.command else {
             panic!()
         };
         assert_eq!(reason, "Gone");
-        assert_eq!(msgs[0].prefix, Some(UID.into()));
+        assert_eq!(msg.prefix, Some(UID.into()));
     }
 
     // -----------------------------------------------------------------------
@@ -888,11 +931,11 @@ mod tests {
             channel: "#x".into(),
             reason: Some("bye".into()),
         };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
+        let msg = translate_outbound(&cmd, SID, false, 0);
         let IrcCommand::Part {
             ref channel,
             ref reason,
-        } = msgs[0].command
+        } = msg.command
         else {
             panic!()
         };
@@ -907,8 +950,8 @@ mod tests {
             channel: "#x".into(),
             reason: None,
         };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
-        let IrcCommand::Part { ref reason, .. } = msgs[0].command else {
+        let msg = translate_outbound(&cmd, SID, false, 0);
+        let IrcCommand::Part { ref reason, .. } = msg.command else {
             panic!()
         };
         assert!(reason.is_none());
@@ -926,8 +969,8 @@ mod tests {
             text: "hello".into(),
             timestamp: None,
         };
-        let msgs = translate_outbound(&cmd, SID, true, 0);
-        assert_eq!(msgs[0].tags, []);
+        let msg = translate_outbound(&cmd, SID, true, 0);
+        assert_eq!(msg.tags, []);
     }
 
     /// Builds a UTC instant from Unix seconds and nanoseconds.
@@ -943,9 +986,8 @@ mod tests {
             text: "hi".into(),
             timestamp: Some(t),
         };
-        let msgs = translate_outbound(&cmd, SID, true, 0);
-        msgs[0]
-            .tags
+        let msg = translate_outbound(&cmd, SID, true, 0);
+        msg.tags
             .iter()
             .find(|(k, _)| k == "time")
             .and_then(|(_, v)| v.clone())
@@ -1042,9 +1084,9 @@ mod tests {
             text: "hi".into(),
             timestamp: Some(t),
         };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
+        let msg = translate_outbound(&cmd, SID, false, 0);
         assert!(
-            msgs[0].tags.is_empty(),
+            msg.tags.is_empty(),
             "expected no tags when mtags not active"
         );
     }
@@ -1059,8 +1101,8 @@ mod tests {
             uid: UID.into(),
             reason: "brb".into(),
         };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
-        let IrcCommand::Away { ref reason } = msgs[0].command else {
+        let msg = translate_outbound(&cmd, SID, false, 0);
+        let IrcCommand::Away { ref reason } = msg.command else {
             panic!()
         };
         assert_eq!(reason.as_deref(), Some("brb"));
@@ -1069,8 +1111,8 @@ mod tests {
     #[test]
     fn outbound_clear_away_has_no_reason() {
         let cmd = S2SCommand::ClearAway { uid: UID.into() };
-        let msgs = translate_outbound(&cmd, SID, false, 0);
-        let IrcCommand::Away { ref reason } = msgs[0].command else {
+        let msg = translate_outbound(&cmd, SID, false, 0);
+        let IrcCommand::Away { ref reason } = msg.command else {
             panic!()
         };
         assert!(reason.is_none());
@@ -1082,10 +1124,9 @@ mod tests {
 
     #[test]
     fn outbound_burst_complete_produces_eos_with_sid_prefix() {
-        let msgs = translate_outbound(&S2SCommand::BurstComplete, SID, false, 0);
-        assert_eq!(msgs.len(), 1);
-        assert!(matches!(msgs[0].command, IrcCommand::Eos));
-        assert_eq!(msgs[0].prefix, Some(SID.into()));
+        let msg = translate_outbound(&S2SCommand::BurstComplete, SID, false, 0);
+        assert!(matches!(msg.command, IrcCommand::Eos));
+        assert_eq!(msg.prefix, Some(SID.into()));
     }
 
     // -----------------------------------------------------------------------
@@ -1098,18 +1139,17 @@ mod tests {
             uid: UID.into(),
             new_nick: "newnick".into(),
         };
-        let msgs = translate_outbound(&cmd, SID, false, 1_700_000_000);
-        assert_eq!(msgs.len(), 1);
+        let msg = translate_outbound(&cmd, SID, false, 1_700_000_000);
         let IrcCommand::Nick {
             new_nick,
             timestamp,
-        } = &msgs[0].command
+        } = &msg.command
         else {
             panic!("expected Nick command");
         };
         assert_eq!(new_nick, "newnick");
         assert_eq!(*timestamp, 1_700_000_000);
-        assert_eq!(msgs[0].prefix, Some(UID.into()));
+        assert_eq!(msg.prefix, Some(UID.into()));
     }
 
     // -----------------------------------------------------------------------
@@ -1204,9 +1244,8 @@ mod tests {
                 crate::discord::DiscordPresence::Online,
             )
             .expect("a new Discord user is introduced");
-        for msg in translate_outbound(&state.introduce_command("discord"), "002", false, 0) {
-            assert!(msg.to_wire().is_ok(), "{msg:?}: {:?}", msg.to_wire());
-        }
+        let msg = translate_outbound(&state.introduce_command("discord"), "002", false, 0);
+        assert!(msg.to_wire().is_ok(), "{msg:?}: {:?}", msg.to_wire());
     }
 
     /// Prefixes an uplink could send: well-formed SIDs/UIDs, arbitrary
@@ -1263,5 +1302,116 @@ mod tests {
             panic!("expected UserIntroduced");
         };
         assert_eq!(server_sid, "a\u{20AC}b");
+    }
+
+    #[test]
+    fn parse_time_tag_duplicate_uses_last_value() {
+        let tags = vec![
+            ("time".into(), Some("2020-01-01T00:00:00.000Z".into())),
+            ("time".into(), Some("2023-11-14T22:13:20.000Z".into())),
+        ];
+        assert_eq!(
+            parse_time_tag(&tags),
+            Some(Timestamp::from_second(1_700_000_000).unwrap())
+        );
+    }
+
+    #[test]
+    fn inbound_uid_prefers_vhost_then_cloaked_host_over_real_host() {
+        let mut p1 = uid_params();
+        p1.host = "real.isp.net".into();
+        p1.cloaked_host = "clk-12345.isp.net".into();
+        p1.vhost = "user.vhost.net".into();
+        let S2SEvent::UserIntroduced { host: h1, .. } = translate_inbound(&uid_msg(p1)).unwrap()
+        else {
+            panic!("expected UserIntroduced");
+        };
+        assert_eq!(h1, "user.vhost.net");
+
+        let mut p2 = uid_params();
+        p2.host = "real.isp.net".into();
+        p2.cloaked_host = "clk-12345.isp.net".into();
+        p2.vhost = "*".into();
+        let S2SEvent::UserIntroduced { host: h2, .. } = translate_inbound(&uid_msg(p2)).unwrap()
+        else {
+            panic!("expected UserIntroduced");
+        };
+        assert_eq!(h2, "clk-12345.isp.net");
+    }
+
+    #[test]
+    fn inbound_uid_servername_prefix_extracts_sid_from_uid() {
+        let mut p = uid_params();
+        p.uid = "007AAAAAA".into();
+        let msg = IrcMessage {
+            tags: vec![],
+            prefix: Some("irc.example.net".into()),
+            command: IrcCommand::Uid(p),
+        };
+        let S2SEvent::UserIntroduced { server_sid, .. } = translate_inbound(&msg).unwrap() else {
+            panic!("expected UserIntroduced");
+        };
+        assert_eq!(server_sid, "007");
+    }
+
+    #[test]
+    fn inbound_squit_case_insensitive_and_single_param() {
+        let msg = IrcMessage {
+            tags: vec![],
+            prefix: Some(SID.into()),
+            command: IrcCommand::Raw {
+                command: "squit".into(),
+                params: vec!["leaf.example.net".into()],
+            },
+        };
+        assert_eq!(
+            translate_inbound(&msg),
+            Some(S2SEvent::ServerQuit {
+                sid: "leaf.example.net".into(),
+                reason: String::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn inbound_missing_prefix_returns_none_for_source_commands() {
+        let cases = [
+            IrcCommand::Uid(uid_params()),
+            IrcCommand::Nick {
+                new_nick: "Bob".into(),
+                timestamp: 1,
+            },
+            IrcCommand::Quit {
+                reason: "bye".into(),
+            },
+            IrcCommand::Part {
+                channel: "#general".into(),
+                reason: None,
+            },
+            IrcCommand::Privmsg {
+                target: "#general".into(),
+                text: "hi".into(),
+            },
+            IrcCommand::Notice {
+                target: "#general".into(),
+                text: "hi".into(),
+            },
+            IrcCommand::Away {
+                reason: Some("afk".into()),
+            },
+        ];
+        for command in cases {
+            for prefix in [None, Some(String::new())] {
+                let msg = IrcMessage {
+                    tags: vec![],
+                    prefix,
+                    command: command.clone(),
+                };
+                assert!(
+                    translate_inbound(&msg).is_none(),
+                    "expected None when prefix is missing or empty: {msg:?}"
+                );
+            }
+        }
     }
 }

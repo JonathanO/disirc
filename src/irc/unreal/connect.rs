@@ -13,6 +13,9 @@ use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::client::danger::{
     HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier,
 };
+use tokio_rustls::rustls::crypto::{
+    WebPkiSupportedAlgorithms, aws_lc_rs, verify_tls12_signature, verify_tls13_signature,
+};
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::rustls::{
     ClientConfig, DigitallySignedStruct, Error as TlsError, SignatureScheme,
@@ -50,11 +53,18 @@ pub(crate) async fn connect(
         })??;
 
     if tls {
-        let config = Arc::new(make_accept_any_tls_config());
+        let config = Arc::new(make_accept_any_tls_config()?);
         let connector = TlsConnector::from(config);
         let server_name = ServerName::try_from(host.to_owned())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-        let tls_stream = connector.connect(server_name, tcp).await?;
+        let tls_stream = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("TLS handshake timed out after {connect_timeout_secs}s"),
+                )
+            })??;
         let (r, w) = tokio::io::split(tls_stream);
         Ok((
             LineReader::new(Box::new(r) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -69,11 +79,21 @@ pub(crate) async fn connect(
     }
 }
 
-fn make_accept_any_tls_config() -> ClientConfig {
-    ClientConfig::builder()
+fn make_accept_any_tls_config() -> io::Result<ClientConfig> {
+    // Select aws-lc-rs explicitly because serenity pulls in rustls/ring while
+    // tokio-rustls enables rustls/aws-lc-rs. Without an explicit provider,
+    // ClientConfig::builder() panics at runtime.
+    let provider = aws_lc_rs::default_provider();
+    let verifier = Arc::new(AcceptAnyCert {
+        algorithms: provider.signature_verification_algorithms,
+    });
+    let builder = ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(builder
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert))
-        .with_no_client_auth()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth())
 }
 
 /// A TLS server-certificate verifier that accepts any certificate.
@@ -81,9 +101,12 @@ fn make_accept_any_tls_config() -> ClientConfig {
 /// IRC servers (including `UnrealIRCd`) commonly use self-signed certificates
 /// for server links. The link password is the real authentication mechanism;
 /// cert verification would add operator burden without a security benefit
-/// in this context.
+/// in this context. Handshake signatures are still verified against the
+/// presented certificate.
 #[derive(Debug)]
-struct AcceptAnyCert;
+struct AcceptAnyCert {
+    algorithms: WebPkiSupportedAlgorithms,
+}
 
 impl ServerCertVerifier for AcceptAnyCert {
     fn verify_server_cert(
@@ -99,36 +122,24 @@ impl ServerCertVerifier for AcceptAnyCert {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls12_signature(message, cert, dss, &self.algorithms)
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, TlsError> {
-        Ok(HandshakeSignatureValid::assertion())
+        verify_tls13_signature(message, cert, dss, &self.algorithms)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![
-            SignatureScheme::RSA_PKCS1_SHA1,
-            SignatureScheme::ECDSA_SHA1_Legacy,
-            SignatureScheme::RSA_PKCS1_SHA256,
-            SignatureScheme::ECDSA_NISTP256_SHA256,
-            SignatureScheme::ECDSA_NISTP384_SHA384,
-            SignatureScheme::ECDSA_NISTP521_SHA512,
-            SignatureScheme::RSA_PSS_SHA256,
-            SignatureScheme::RSA_PSS_SHA384,
-            SignatureScheme::RSA_PSS_SHA512,
-            SignatureScheme::ED25519,
-            SignatureScheme::ED448,
-        ]
+        self.algorithms.supported_schemes()
     }
 }
 
@@ -136,16 +147,13 @@ impl ServerCertVerifier for AcceptAnyCert {
 mod tests {
     use super::*;
 
-    // The connect() function requires a live network endpoint, so real
-    // connection tests are #[ignore]. The certificate verifier is a pass-through
-    // with no branch logic to test. The only meaningful unit test here checks
-    // that a refused connection surfaces as an error.
-
     /// `AcceptAnyCert` must declare at least one signature scheme so that TLS
     /// negotiation can succeed (an empty list prevents any cipher suite agreement).
     #[test]
     fn accept_any_cert_supports_at_least_one_scheme() {
-        let v = AcceptAnyCert;
+        let v = AcceptAnyCert {
+            algorithms: aws_lc_rs::default_provider().signature_verification_algorithms,
+        };
         assert!(
             !v.supported_verify_schemes().is_empty(),
             "supported_verify_schemes must not be empty"
@@ -162,6 +170,34 @@ mod tests {
 
         let result = connect("127.0.0.1", port, false, 5).await;
         assert!(result.is_err(), "expected connection error, got Ok");
+    }
+
+    #[test]
+    fn make_accept_any_tls_config_succeeds() {
+        let _config =
+            make_accept_any_tls_config().expect("TLS config must build without panicking");
+    }
+
+    /// A TCP peer that accepts a connection but never sends a TLS `ServerHello`
+    /// must time out rather than hanging forever.
+    #[tokio::test]
+    async fn tls_handshake_times_out_on_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            // Hold the socket open silently.
+            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+        });
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            connect("127.0.0.1", port, true, 1),
+        )
+        .await
+        .expect("connect() hung past timeout");
+        let err = result.err().expect("expected timeout error, got Ok");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

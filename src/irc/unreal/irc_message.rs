@@ -5,7 +5,7 @@
 //! wire-format line; a single parser turns a wire-format line into an
 //! [`IrcMessage`].
 
-#![allow(clippy::module_name_repetitions)]
+use std::fmt::Write as _;
 
 use thiserror::Error;
 
@@ -165,6 +165,8 @@ pub(crate) enum IrcCommand {
         target_uid: String,
         /// The new nick being forced.
         new_nick: String,
+        /// Optional nick-change timestamp (`UnrealIRCd` sends 3 parameters).
+        timestamp: Option<u64>,
     },
     // ---- Messaging ----
     /// `PRIVMSG` — message to a channel or user.
@@ -224,6 +226,9 @@ pub(crate) enum ParseError {
     /// Line is empty or contains only spaces (0x20) and the CRLF.
     #[error("line is empty")]
     Empty,
+    /// Prefix sigil `:` was present with an empty prefix value.
+    #[error("message prefix is empty")]
+    InvalidPrefix,
     /// A known command did not have enough parameters to be fully parsed.
     #[error("{command} requires at least {required} parameter(s), got {got}")]
     MissingParams {
@@ -251,9 +256,9 @@ pub(crate) enum SerializeError {
     /// inject a second line.
     #[error("message contains a forbidden character {ch:?} (CR, LF, or NUL)")]
     ForbiddenCharacter { ch: char },
-    /// The serialized line exceeded 4096 bytes (excluding `\r\n`).
-    #[error("serialized line is {len} bytes, exceeds 4096-byte limit")]
-    LineTooLong { len: usize },
+    /// The serialized line exceeded the negotiated byte limit (excluding `\r\n`).
+    #[error("serialized line is {len} bytes, exceeds {limit}-byte limit")]
+    LineTooLong { len: usize, limit: usize },
 }
 
 // ---------------------------------------------------------------------------
@@ -273,12 +278,14 @@ impl IrcMessage {
     /// - [`ParseError::Empty`] if the line is empty or contains only spaces.
     /// - [`ParseError::MissingParams`] if a known command has fewer parameters than required.
     pub(crate) fn parse(line: &str) -> Result<Self, ParseError> {
-        let line = line.trim_end_matches('\n').trim_end_matches('\r');
-        if line.trim_start_matches(' ').is_empty() {
+        let line = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        let mut rest = line.trim_start_matches(' ');
+        if rest.is_empty() {
             return Err(ParseError::Empty);
         }
-
-        let mut rest = line;
 
         // Tags: "@key=val;key2 ..."
         let tags = if rest.starts_with('@') {
@@ -294,6 +301,9 @@ impl IrcMessage {
         // Prefix: ":server ..."
         let prefix = if rest.starts_with(':') {
             let (pfx, remainder) = rest[1..].split_once(' ').unwrap_or((&rest[1..], ""));
+            if pfx.is_empty() {
+                return Err(ParseError::InvalidPrefix);
+            }
             rest = remainder;
             Some(pfx.to_string())
         } else {
@@ -307,8 +317,8 @@ impl IrcMessage {
 
         // Command token and remaining params
         let (cmd_str, params_str) = rest.split_once(' ').unwrap_or((rest, ""));
-        let params = parse_params(params_str.trim_start_matches(' '));
-        let command = build_command(cmd_str, params)?;
+        let (params, has_trailing) = parse_params(params_str.trim_start_matches(' '));
+        let command = build_command(cmd_str, params, has_trailing)?;
 
         Ok(IrcMessage {
             tags,
@@ -317,24 +327,36 @@ impl IrcMessage {
         })
     }
 
-    /// Serialize this message to a wire-format line including the trailing `\r\n`.
+    /// Maximum `IRCv3` tag section length on `UnrealIRCd` S2S (bytes, including `@`).
+    pub(crate) const MAX_TAG_BYTES: usize = 8191;
+    /// Maximum non-tag body length without `BIGLINES` (512 bytes minus `\r\n`).
+    pub(crate) const MAX_BODY_BYTES_STD: usize = 510;
+    /// Maximum non-tag body length with `BIGLINES` (16,384 bytes minus `\r\n`).
+    pub(crate) const MAX_BODY_BYTES_BIGLINES: usize = 16_382;
+
+    /// Serialize this message to a `\r\n`-terminated wire line using standard
+    /// IRC body length limits (510 body bytes + up to 8,191 tag bytes).
     ///
-    /// # Errors
-    ///
-    /// - [`SerializeError::InvalidParam`] if a non-trailing parameter is empty,
-    ///   contains a space, or starts with `:`.
-    /// - [`SerializeError::InvalidField`] if the prefix, a tag key, a `Raw`
-    ///   command name, or an `SJOIN` member would be read differently (see the
-    ///   table in spec 07).
+    /// Returns:
+    /// - [`SerializeError::InvalidField`] if a tag key, prefix, command name,
+    ///   or non-trailing parameter would break wire framing.
     /// - [`SerializeError::ForbiddenCharacter`] if any field contains CR, LF, or
-    ///   NUL.  Tag values escape CR and LF, so only NUL is forbidden there.
-    /// - [`SerializeError::LineTooLong`] if the line (excluding `\r\n`) exceeds
-    ///   4096 bytes.
+    ///   NUL. Tag values escape CR and LF, so only NUL is forbidden there.
+    /// - [`SerializeError::LineTooLong`] if the tag section exceeds 8,191 bytes
+    ///   or the non-tag body exceeds 510 bytes.
     pub(crate) fn to_wire(&self) -> Result<String, SerializeError> {
+        self.to_wire_with_biglines(false)
+    }
+
+    /// Serialize this message using either standard (510-byte) or `BIGLINES`
+    /// (16,382-byte) body limits.
+    pub(crate) fn to_wire_with_biglines(&self, biglines: bool) -> Result<String, SerializeError> {
         let mut out = String::new();
 
         // Tags
-        if !self.tags.is_empty() {
+        let body_start = if self.tags.is_empty() {
+            0
+        } else {
             out.push('@');
             for (i, (key, value)) in self.tags.iter().enumerate() {
                 if i > 0 {
@@ -353,8 +375,16 @@ impl IrcMessage {
                     out.push_str(&escape_tag_value(v));
                 }
             }
+            let tag_len = out.len();
+            if tag_len > Self::MAX_TAG_BYTES {
+                return Err(SerializeError::LineTooLong {
+                    len: tag_len,
+                    limit: Self::MAX_TAG_BYTES,
+                });
+            }
             out.push(' ');
-        }
+            out.len()
+        };
 
         // Prefix
         if let Some(prefix) = &self.prefix {
@@ -374,16 +404,24 @@ impl IrcMessage {
         write_command(&self.command, &mut out)?;
 
         // A CR, LF, or NUL in any field would end the line early or inject a
-        // second line.  Checking the whole line covers every field at once:
+        // second line. Checking the whole line covers every field at once:
         // tags, prefix, command, and parameters.
         if let Some(ch) = out.chars().find(|c| matches!(c, '\r' | '\n' | '\0')) {
             return Err(SerializeError::ForbiddenCharacter { ch });
         }
 
-        // Length check (before \r\n)
-        let len = out.len();
-        if len > 4096 {
-            return Err(SerializeError::LineTooLong { len });
+        // Body length check (excluding tags and \r\n)
+        let body_len = out.len() - body_start;
+        let body_limit = if biglines {
+            Self::MAX_BODY_BYTES_BIGLINES
+        } else {
+            Self::MAX_BODY_BYTES_STD
+        };
+        if body_len > body_limit {
+            return Err(SerializeError::LineTooLong {
+                len: body_len,
+                limit: body_limit,
+            });
         }
 
         out.push_str("\r\n");
@@ -414,11 +452,15 @@ fn parse_tags(tag_str: &str) -> Vec<(String, Option<String>)> {
     tag_str
         .split(';')
         .filter(|s| !s.is_empty())
-        .map(|tag| {
+        .filter_map(|tag| {
             if let Some((key, val)) = tag.split_once('=') {
-                (key.to_string(), Some(unescape_tag_value(val)))
+                if key.is_empty() {
+                    None
+                } else {
+                    Some((key.to_string(), Some(unescape_tag_value(val))))
+                }
             } else {
-                (tag.to_string(), None)
+                Some((tag.to_string(), None))
             }
         })
         .collect()
@@ -445,15 +487,17 @@ fn unescape_tag_value(val: &str) -> String {
     result
 }
 
-fn parse_params(s: &str) -> Vec<String> {
+fn parse_params(s: &str) -> (Vec<String>, bool) {
     if s.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let mut params = Vec::new();
+    let mut has_trailing = false;
     let mut rest = s;
     while !rest.is_empty() {
         if let Some(trailing) = rest.strip_prefix(':') {
             params.push(trailing.to_string());
+            has_trailing = true;
             break;
         }
         let (param, remainder) = rest.split_once(' ').unwrap_or((rest, ""));
@@ -462,7 +506,7 @@ fn parse_params(s: &str) -> Vec<String> {
         }
         rest = remainder.trim_start_matches(' ');
     }
-    params
+    (params, has_trailing)
 }
 
 /// Validated parameter iterator for building typed commands.
@@ -481,9 +525,14 @@ impl Params {
             .expect("take_params validated enough elements")
     }
 
-    /// Parse the next parameter, falling back to `T::default()` on parse failure.
-    fn next_parse<T: std::str::FromStr + Default>(&mut self) -> T {
-        self.next().parse().unwrap_or_default()
+    /// Parse the next parameter, logging a warning and falling back to
+    /// `T::default()` on parse failure.
+    fn next_parse<T: std::str::FromStr + Default>(&mut self, field: &'static str) -> T {
+        let raw = self.next();
+        raw.parse().unwrap_or_else(|_| {
+            tracing::warn!(field, value = %raw, "failed to parse integer parameter, using default");
+            T::default()
+        })
     }
 
     /// Consume all remaining parameters and return the last one (the trailing
@@ -530,7 +579,11 @@ fn take_params(
 }
 
 /// Build a typed `IrcCommand` from the raw command name and parameter list.
-fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseError> {
+fn build_command(
+    name: &str,
+    params: Vec<String>,
+    has_trailing: bool,
+) -> Result<IrcCommand, ParseError> {
     let upper = name.to_ascii_uppercase();
     match upper.as_str() {
         "PASS" => {
@@ -542,7 +595,7 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
         "SERVER" => {
             let mut p = take_params("SERVER", params, 3, 3)?;
             let name = p.next();
-            let hop_count = p.next_parse();
+            let hop_count = p.next_parse("SERVER.hop_count");
             Ok(IrcCommand::Server {
                 name,
                 hop_count,
@@ -552,7 +605,7 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
         "SID" => {
             let mut p = take_params("SID", params, 4, 4)?;
             let name = p.next();
-            let hop_count = p.next_parse();
+            let hop_count = p.next_parse("SID.hop_count");
             let sid = p.next();
             Ok(IrcCommand::Sid {
                 name,
@@ -566,8 +619,8 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
             let mut p = take_params("UID", params, 12, 12)?;
             Ok(IrcCommand::Uid(UidParams {
                 nick: p.next(),
-                hop_count: p.next_parse(),
-                timestamp: p.next_parse(),
+                hop_count: p.next_parse("UID.hop_count"),
+                timestamp: p.next_parse("UID.timestamp"),
                 ident: p.next(),
                 host: p.next(),
                 uid: p.next(),
@@ -581,31 +634,33 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
         }
         "SJOIN" => {
             // UnrealIRCd may omit the modes parameter when no channel modes are
-            // set, so accept 3 or more parameters.  With 3: timestamp, channel,
-            // trailing members.  With 4+: timestamp, channel, modes, trailing
-            // members (extra params between modes and trailing are mode params
-            // like "+l 10 :@UID").
+            // set, or omit the trailing member list on mode-only SJOINs.
             let param_count = params.len();
             let mut p = take_params("SJOIN", params, 3, usize::MAX)?;
-            let timestamp = p.next_parse();
+            let timestamp = p.next_parse("SJOIN.timestamp");
             let channel = p.next();
-            let (modes, members) = if param_count >= 4 {
-                let m = p.next();
-                let members: Vec<String> = p
-                    .trailing()
-                    .split(' ')
-                    .filter(|m| !m.is_empty())
+            let parse_members = |raw: &str| -> Vec<String> {
+                raw.split(' ')
+                    .filter(|m| !m.is_empty() && !m.starts_with(['&', '"', '\'']))
                     .map(str::to_string)
-                    .collect();
-                (m, members)
+                    .collect()
+            };
+            let (modes, members) = if has_trailing {
+                if param_count >= 4 {
+                    let m = p.next();
+                    let members = parse_members(&p.trailing());
+                    (m, members)
+                } else {
+                    let members = parse_members(&p.trailing());
+                    (String::new(), members)
+                }
             } else {
-                let members: Vec<String> = p
-                    .trailing()
-                    .split(' ')
-                    .filter(|m| !m.is_empty())
-                    .map(str::to_string)
-                    .collect();
-                (String::new(), members)
+                let third = p.next();
+                if third.starts_with('+') || param_count >= 4 {
+                    (third, Vec::new())
+                } else {
+                    (String::new(), parse_members(&third))
+                }
             };
             Ok(IrcCommand::Sjoin(SjoinParams {
                 timestamp,
@@ -643,7 +698,7 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
         "NICK" => {
             let mut p = take_params("NICK", params, 2, 2)?;
             let new_nick = p.next();
-            let timestamp = p.next_parse();
+            let timestamp = p.next_parse("NICK.timestamp");
             Ok(IrcCommand::Nick {
                 new_nick,
                 timestamp,
@@ -662,10 +717,23 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
             })
         }
         "SVSNICK" => {
-            let mut p = take_params("SVSNICK", params, 2, 2)?;
+            let mut p = take_params("SVSNICK", params, 2, 3)?;
+            let target_uid = p.next();
+            let new_nick = p.next();
+            let timestamp = p.optional_trailing().map(|raw| {
+                raw.parse().unwrap_or_else(|_| {
+                    tracing::warn!(
+                        field = "SVSNICK.timestamp",
+                        value = %raw,
+                        "failed to parse integer parameter, using default"
+                    );
+                    0
+                })
+            });
             Ok(IrcCommand::Svsnick {
-                target_uid: p.next(),
-                new_nick: p.next(),
+                target_uid,
+                new_nick,
+                timestamp,
             })
         }
         "PRIVMSG" => {
@@ -685,10 +753,10 @@ fn build_command(name: &str, params: Vec<String>) -> Result<IrcCommand, ParseErr
             })
         }
         "PING" => {
-            let p = take_params("PING", params, 1, 1)?;
-            Ok(IrcCommand::Ping {
-                token: p.trailing(),
-            })
+            // S2S PING can have 1 param (`PING :origin`) or 2 params
+            // (`PING origin destination`). Always echo `origin` (`params[0]`).
+            let mut p = take_params("PING", params, 1, 2)?;
+            Ok(IrcCommand::Ping { token: p.next() })
         }
         "PONG" => {
             let mut p = take_params("PONG", params, 2, 2)?;
@@ -740,7 +808,10 @@ fn escape_tag_value(val: &str) -> String {
 /// With no parameters, a typed command gives either the typed variant or a
 /// missing-parameter error; only an unknown name gives `Raw`.
 fn is_typed_command(name: &str) -> bool {
-    !matches!(build_command(name, Vec::new()), Ok(IrcCommand::Raw { .. }))
+    !matches!(
+        build_command(name, Vec::new(), false),
+        Ok(IrcCommand::Raw { .. })
+    )
 }
 
 fn append_param(out: &mut String, param: &str, index: usize) -> Result<(), SerializeError> {
@@ -773,8 +844,7 @@ fn write_command(cmd: &IrcCommand, out: &mut String) -> Result<(), SerializeErro
         } => {
             out.push_str("SERVER");
             append_param(out, name, 0)?;
-            let hc = hop_count.to_string();
-            append_param(out, &hc, 1)?;
+            let _ = write!(out, " {hop_count}");
             append_trailing(out, description);
         }
         IrcCommand::Sid {
@@ -785,8 +855,7 @@ fn write_command(cmd: &IrcCommand, out: &mut String) -> Result<(), SerializeErro
         } => {
             out.push_str("SID");
             append_param(out, name, 0)?;
-            let hc = hop_count.to_string();
-            append_param(out, &hc, 1)?;
+            let _ = write!(out, " {hop_count}");
             append_param(out, sid, 2)?;
             append_trailing(out, description);
         }
@@ -799,10 +868,7 @@ fn write_command(cmd: &IrcCommand, out: &mut String) -> Result<(), SerializeErro
         IrcCommand::Uid(p) => {
             out.push_str("UID");
             append_param(out, &p.nick, 0)?;
-            let hc = p.hop_count.to_string();
-            append_param(out, &hc, 1)?;
-            let ts = p.timestamp.to_string();
-            append_param(out, &ts, 2)?;
+            let _ = write!(out, " {} {}", p.hop_count, p.timestamp);
             append_param(out, &p.ident, 3)?;
             append_param(out, &p.host, 4)?;
             append_param(out, &p.uid, 5)?;
@@ -815,15 +881,19 @@ fn write_command(cmd: &IrcCommand, out: &mut String) -> Result<(), SerializeErro
         }
         IrcCommand::Sjoin(p) => {
             out.push_str("SJOIN");
-            let ts = p.timestamp.to_string();
-            append_param(out, &ts, 0)?;
+            let _ = write!(out, " {}", p.timestamp);
             append_param(out, &p.channel, 1)?;
             if !p.modes.is_empty() {
                 append_param(out, &p.modes, 2)?;
             }
             // Members are joined with spaces into one trailing parameter, so
-            // a member must be non-empty and contain no space.
-            if let Some(member) = p.members.iter().find(|m| m.is_empty() || m.contains(' ')) {
+            // a member must be non-empty, contain no space, and not start with
+            // an UnrealIRCd list-mode prefix (`&`, `"`, `'`).
+            if let Some(member) = p
+                .members
+                .iter()
+                .find(|m| m.is_empty() || m.contains(' ') || m.starts_with(['&', '"', '\'']))
+            {
                 return Err(SerializeError::InvalidField {
                     field: "SJOIN member",
                     value: member.clone(),
@@ -862,8 +932,7 @@ fn write_command(cmd: &IrcCommand, out: &mut String) -> Result<(), SerializeErro
         } => {
             out.push_str("NICK");
             append_param(out, new_nick, 0)?;
-            let ts = timestamp.to_string();
-            append_param(out, &ts, 1)?;
+            let _ = write!(out, " {timestamp}");
         }
         IrcCommand::Quit { reason } => {
             out.push_str("QUIT");
@@ -878,10 +947,14 @@ fn write_command(cmd: &IrcCommand, out: &mut String) -> Result<(), SerializeErro
         IrcCommand::Svsnick {
             target_uid,
             new_nick,
+            timestamp,
         } => {
             out.push_str("SVSNICK");
             append_param(out, target_uid, 0)?;
             append_param(out, new_nick, 1)?;
+            if let Some(ts) = timestamp {
+                let _ = write!(out, " :{ts}");
+            }
         }
         IrcCommand::Privmsg { target, text } => {
             out.push_str("PRIVMSG");
@@ -1404,6 +1477,7 @@ mod tests {
             IrcCommand::Svsnick {
                 target_uid: "ABC000001".to_string(),
                 new_nick: "Alice2".to_string(),
+                timestamp: None,
             }
         );
     }
@@ -1652,14 +1726,17 @@ mod tests {
 
     #[test]
     fn serialize_line_too_long_is_error() {
-        // Build a PRIVMSG whose body pushes the line past 4096 bytes.
-        let text = "x".repeat(4090);
+        // Build a PRIVMSG whose body pushes the line past the standard 510-byte body limit.
+        let text = "x".repeat(600);
         let m = msg(IrcCommand::Privmsg {
             target: "#ch".to_string(),
             text,
         });
         match m.to_wire() {
-            Err(SerializeError::LineTooLong { len }) => assert!(len > 4096),
+            Err(SerializeError::LineTooLong { len, limit }) => {
+                assert!(len > limit);
+                assert_eq!(limit, IrcMessage::MAX_BODY_BYTES_STD);
+            }
             other => panic!("expected LineTooLong, got {other:?}"),
         }
     }
@@ -1849,6 +1926,7 @@ mod tests {
             12 => IrcCommand::Svsnick {
                 target_uid: text(),
                 new_nick: text(),
+                timestamp: tc.draw(gs::optional(gs::integers())),
             },
             13 => IrcCommand::Privmsg {
                 target: text(),
@@ -2139,32 +2217,107 @@ mod tests {
         let _ = IrcMessage::parse(&line);
     }
 
-    // ---- Boundary: 4096-byte line limit ------------------------------------
+    // ---- Boundary: standard and BIGLINES body limits -----------------------
 
-    /// Exactly 4096 bytes (excluding \r\n) must succeed — the limit is exclusive.
+    /// Exactly 510 body bytes (excluding \r\n) succeeds without BIGLINES.
     #[test]
-    fn serialize_exactly_4096_bytes_succeeds() {
-        // "PRIVMSG #ch :" = 13 bytes; pad text to reach exactly 4096.
-        let text = "x".repeat(4096 - 13);
+    fn serialize_exactly_510_bytes_succeeds() {
+        // "PRIVMSG #ch :" = 13 bytes; pad text to reach exactly 510.
+        let text = "x".repeat(IrcMessage::MAX_BODY_BYTES_STD - 13);
         let m = msg(IrcCommand::Privmsg {
             target: "#ch".to_string(),
             text,
         });
-        assert!(m.to_wire().is_ok(), "4096-byte line should succeed");
+        assert!(m.to_wire().is_ok(), "510-byte body should succeed");
     }
 
-    /// 4097 bytes must fail.
+    /// 511 body bytes fails without BIGLINES and succeeds with BIGLINES.
     #[test]
-    fn serialize_4097_bytes_fails() {
-        let text = "x".repeat(4096 - 13 + 1);
+    fn serialize_511_bytes_fails_standard_succeeds_biglines() {
+        let text = "x".repeat(IrcMessage::MAX_BODY_BYTES_STD - 13 + 1);
         let m = msg(IrcCommand::Privmsg {
             target: "#ch".to_string(),
             text,
         });
         assert!(
-            matches!(m.to_wire(), Err(SerializeError::LineTooLong { .. })),
-            "4097-byte line should fail"
+            matches!(
+                m.to_wire(),
+                Err(SerializeError::LineTooLong {
+                    len: 511,
+                    limit: 510
+                })
+            ),
+            "511-byte body should fail without BIGLINES"
         );
+        assert!(
+            m.to_wire_with_biglines(true).is_ok(),
+            "511-byte body should succeed with BIGLINES"
+        );
+    }
+
+    /// BIGLINES enforces the 16,382-byte body limit and 8,191-byte tag limit.
+    #[test]
+    fn serialize_biglines_and_tag_limits() {
+        let exact_body = msg(IrcCommand::Privmsg {
+            target: "#ch".to_string(),
+            text: "x".repeat(IrcMessage::MAX_BODY_BYTES_BIGLINES - 13),
+        });
+        assert!(exact_body.to_wire_with_biglines(true).is_ok());
+
+        let over_body = msg(IrcCommand::Privmsg {
+            target: "#ch".to_string(),
+            text: "x".repeat(IrcMessage::MAX_BODY_BYTES_BIGLINES - 13 + 1),
+        });
+        assert!(matches!(
+            over_body.to_wire_with_biglines(true),
+            Err(SerializeError::LineTooLong { limit: 16_382, .. })
+        ));
+
+        let over_tags = IrcMessage {
+            tags: vec![("k".into(), Some("a".repeat(IrcMessage::MAX_TAG_BYTES)))],
+            prefix: None,
+            command: IrcCommand::Eos,
+        };
+        assert!(matches!(
+            over_tags.to_wire_with_biglines(true),
+            Err(SerializeError::LineTooLong { limit: 8191, .. })
+        ));
+
+        // Exact MAX_TAG_BYTES tag section ("@k=" is 3 bytes + 8,188 'a's = 8,191 bytes) succeeds.
+        let exact_tags = IrcMessage {
+            tags: vec![("k".into(), Some("a".repeat(IrcMessage::MAX_TAG_BYTES - 3)))],
+            prefix: None,
+            command: IrcCommand::Eos,
+        };
+        assert!(
+            exact_tags.to_wire_with_biglines(false).is_ok(),
+            "exact MAX_TAG_BYTES tag section must succeed"
+        );
+
+        // Tags + body must be checked independently: 300-byte tag section + 400-byte body
+        // exceeds 510 total bytes, yet succeeds under standard 510-byte body limit.
+        let tagged_body = IrcMessage {
+            tags: vec![("k".into(), Some("a".repeat(300)))],
+            prefix: None,
+            command: IrcCommand::Privmsg {
+                target: "#ch".to_string(),
+                text: "x".repeat(400),
+            },
+        };
+        assert!(
+            tagged_body.to_wire_with_biglines(false).is_ok(),
+            "body_len must exclude tag bytes"
+        );
+    }
+
+    #[test]
+    fn parse_sjoin_three_params_without_trailing_colon_parses_single_member() {
+        let msg = IrcMessage::parse(":001 SJOIN 1700000000 #chan 001AAAA").unwrap();
+        let IrcCommand::Sjoin(p) = msg.command else {
+            panic!("expected Sjoin");
+        };
+        assert_eq!(p.modes, "");
+        assert_eq!(p.members, vec!["001AAAA"]);
     }
 
     // ---- MissingParams errors when known commands have too few params ------
@@ -2229,5 +2382,96 @@ mod tests {
             !logs_contain("ignoring"),
             "unexpected WARN for exact param count"
         );
+    }
+
+    #[test]
+    fn parse_leading_space_before_tags() {
+        let msg = IrcMessage::parse("  @time=1 :001 PING :x").unwrap();
+        assert_eq!(msg.tags, vec![("time".to_string(), Some("1".to_string()))]);
+        assert_eq!(msg.prefix, Some("001".to_string()));
+        assert_eq!(
+            msg.command,
+            IrcCommand::Ping {
+                token: "x".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_empty_prefix_is_error() {
+        assert!(IrcMessage::parse(": EOS").is_err());
+    }
+
+    #[test]
+    fn parse_ignores_empty_tag_key() {
+        let msg = IrcMessage::parse("@=val;time=1 EOS").unwrap();
+        assert_eq!(msg.tags, vec![("time".to_string(), Some("1".to_string()))]);
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn parse_two_param_ping_uses_origin_without_warn() {
+        let msg = IrcMessage::parse(":001 PING irc.uplink.net discord.invalid").unwrap();
+        assert_eq!(
+            msg.command,
+            IrcCommand::Ping {
+                token: "irc.uplink.net".to_string()
+            }
+        );
+        assert!(
+            !logs_contain("ignoring"),
+            "2-param PING must not warn about extra params"
+        );
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn parse_three_param_svsnick_without_warn() {
+        let msg = IrcMessage::parse(":001 SVSNICK ABC000001 Alice2 :1700000000").unwrap();
+        assert_eq!(
+            msg.command,
+            IrcCommand::Svsnick {
+                target_uid: "ABC000001".to_string(),
+                new_nick: "Alice2".to_string(),
+                timestamp: Some(1_700_000_000),
+            }
+        );
+        assert!(
+            !logs_contain("ignoring"),
+            "3-param SVSNICK must not warn about extra params"
+        );
+        assert_eq!(
+            msg.to_wire().unwrap(),
+            ":001 SVSNICK ABC000001 Alice2 :1700000000\r\n"
+        );
+    }
+
+    #[test]
+    fn parse_sjoin_mode_only_without_trailing_has_no_members() {
+        let msg1 = IrcMessage::parse(":001 SJOIN 1700000000 #chan +nt").unwrap();
+        let IrcCommand::Sjoin(p1) = msg1.command else {
+            panic!("expected Sjoin");
+        };
+        assert_eq!(p1.modes, "+nt");
+        assert!(p1.members.is_empty(), "got members: {:?}", p1.members);
+
+        let msg2 = IrcMessage::parse(":001 SJOIN 1700000000 #chan +l 10").unwrap();
+        let IrcCommand::Sjoin(p2) = msg2.command else {
+            panic!("expected Sjoin");
+        };
+        assert_eq!(p2.modes, "+l");
+        assert!(p2.members.is_empty(), "got members: {:?}", p2.members);
+    }
+
+    #[test]
+    fn parse_sjoin_filters_ban_exempt_invex_list_entries() {
+        let msg = IrcMessage::parse(
+            ":001 SJOIN 1700000000 #chan + :@001AAAA &*!*@bad.host \"*!*@exempt '*!*@invex +001BBBB",
+        )
+        .unwrap();
+        let IrcCommand::Sjoin(p) = msg.command else {
+            panic!("expected Sjoin");
+        };
+        assert_eq!(p.members, vec!["@001AAAA", "+001BBBB"]);
     }
 }

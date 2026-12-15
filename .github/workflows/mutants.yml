@@ -12,16 +12,63 @@ env:
 
 on:
   # Run on every pull request. "Mutants (PR diff)" is a required check, so a
-  # paths filter blocks pull requests that do not change Rust code. If the diff
-  # changes no Rust source files, cargo mutants stops before it builds.
+  # paths filter blocks pull requests that do not change Rust code. The plan
+  # job lists mutants without building Rust and skips shards when count is 0.
   pull_request:
   workflow_dispatch:
 
 jobs:
-  incremental-mutants:
-    name: Mutants (PR diff)
+  plan-pr-mutants:
+    name: Mutants (PR diff, plan)
     runs-on: ubuntu-latest
     if: github.event_name == 'pull_request'
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants
+
+      - name: Count mutants in diff
+        id: plan
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff "origin/${BASE_REF}...HEAD" > pr.diff
+          count=$(cargo mutants --list --in-diff pr.diff | wc -l | tr -d ' ')
+          echo "Found ${count} mutants in diff"
+          if [ "$count" -eq 0 ]; then
+            shard_count=0
+            shards='[]'
+          elif [ "$count" -le 25 ]; then
+            shard_count=1
+            shards='[0]'
+          elif [ "$count" -le 120 ]; then
+            shard_count=4
+            shards='[0,1,2,3]'
+          else
+            shard_count=8
+            shards='[0,1,2,3,4,5,6,7]'
+          fi
+          echo "count=${count}" >> "$GITHUB_OUTPUT"
+          echo "shard_count=${shard_count}" >> "$GITHUB_OUTPUT"
+          echo "shards=${shards}" >> "$GITHUB_OUTPUT"
+
+  run-pr-mutants:
+    name: Mutants (PR diff, shard ${{ matrix.shard }}/${{ needs.plan-pr-mutants.outputs.shard_count }})
+    runs-on: ubuntu-latest
+    needs: plan-pr-mutants
+    if: github.event_name == 'pull_request' && needs.plan-pr-mutants.outputs.count != '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.plan-pr-mutants.outputs.shards) }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -38,6 +85,10 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
+          tool: cargo-nextest
+
+      - uses: taiki-e/install-action@v2
+        with:
           tool: wild-linker
 
       - name: Configure Wild linker
@@ -48,17 +99,53 @@ jobs:
           echo 'rustflags = ["-C", "link-arg=--ld-path=wild"]' >> .cargo/config.toml
 
       - name: Generate diff
-        run: git diff origin/${{ github.base_ref }}...HEAD | tee pr.diff
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" > pr.diff
 
       - name: Run mutants on diff
-        run: cargo mutants --no-shuffle -vV --in-diff pr.diff --in-place
+        env:
+          CARGO_INCREMENTAL: 1
+          SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ needs.plan-pr-mutants.outputs.shard_count }}
+        run: >-
+          cargo mutants --no-shuffle -vV --in-diff pr.diff --in-place
+          --test-tool=nextest
+          --shard "${SHARD}/${SHARD_COUNT}"
+          --sharding round-robin
 
       - name: Archive mutants.out
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: mutants-incremental.out
+          name: mutants-incremental-${{ matrix.shard }}.out
           path: mutants.out
+
+  incremental-mutants:
+    name: Mutants (PR diff)
+    runs-on: ubuntu-latest
+    needs: [plan-pr-mutants, run-pr-mutants]
+    if: always() && github.event_name == 'pull_request'
+    steps:
+      - name: Verify PR diff mutation results
+        env:
+          PLAN_RESULT: ${{ needs.plan-pr-mutants.result }}
+          RUN_RESULT: ${{ needs.run-pr-mutants.result }}
+          MUTANT_COUNT: ${{ needs.plan-pr-mutants.outputs.count }}
+        run: |
+          if [ "$PLAN_RESULT" != "success" ]; then
+            echo "Plan job did not succeed: ${PLAN_RESULT}"
+            exit 1
+          fi
+          if [ "$MUTANT_COUNT" = "0" ] && [ "$RUN_RESULT" = "skipped" ]; then
+            echo "No mutants in PR diff."
+            exit 0
+          fi
+          if [ "$RUN_RESULT" != "success" ]; then
+            echo "Mutation shards did not succeed: ${RUN_RESULT}"
+            exit 1
+          fi
+          echo "All ${MUTANT_COUNT} PR diff mutants passed."
 
   full-mutants:
     name: Mutants (full, shard ${{ matrix.shard }}/8)
@@ -85,6 +172,10 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
+          tool: cargo-nextest
+
+      - uses: taiki-e/install-action@v2
+        with:
           tool: wild-linker
 
       - name: Configure Wild linker
@@ -95,7 +186,14 @@ jobs:
           echo 'rustflags = ["-C", "link-arg=--ld-path=wild"]' >> .cargo/config.toml
 
       - name: Run all mutants
-        run: cargo mutants -vV --in-place --shard ${{ matrix.shard }}/8 --sharding round-robin
+        env:
+          CARGO_INCREMENTAL: 1
+          SHARD: ${{ matrix.shard }}
+        run: >-
+          cargo mutants -vV --in-place
+          --test-tool=nextest
+          --shard "${SHARD}/8"
+          --sharding round-robin
 
       - name: Archive mutants.out
         uses: actions/upload-artifact@v7

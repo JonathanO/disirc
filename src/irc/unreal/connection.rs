@@ -1089,7 +1089,7 @@ mod tests {
     }
 
     /// Handshake times out when the uplink never completes SERVER.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn handshake_times_out_on_stalled_uplink() {
         let (mut client_r, mut client_w, _uplink_r, _uplink_w) = make_pair(65_536);
         let cfg = IrcConfig {

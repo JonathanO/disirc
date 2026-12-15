@@ -184,20 +184,37 @@ mod tests {
     async fn tls_handshake_times_out_on_silent_peer() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        let (accepted_tx, mut accepted_rx) = tokio::sync::oneshot::channel();
         let _accept = tokio::spawn(async move {
             let (_stream, _) = listener.accept().await.unwrap();
-            // Hold the socket open silently.
-            tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            let _ = accepted_tx.send(());
+            // Hold the socket open silently until dropped.
+            std::future::pending::<()>().await;
         });
 
-        let result = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            connect("127.0.0.1", port, true, 1),
-        )
-        .await
-        .expect("connect() hung past timeout");
+        let connect_fut = connect("127.0.0.1", port, true, 1);
+        tokio::pin!(connect_fut);
+        // Wait for the peer to accept the TCP socket before pausing time, so
+        // the TCP connect completes on the OS socket and only the TLS
+        // handshake timer advances under paused time.
+        let early = tokio::select! {
+            res = &mut connect_fut => Some(res),
+            _ = &mut accepted_rx => None,
+        };
+        let result = if let Some(res) = early {
+            res
+        } else {
+            tokio::time::pause();
+            tokio::time::timeout(std::time::Duration::from_secs(3), connect_fut)
+                .await
+                .expect("connect() hung past timeout")
+        };
         let err = result.err().expect("expected timeout error, got Ok");
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            err.to_string().contains("TLS handshake timed out"),
+            "expected TLS handshake timeout, got: {err}"
+        );
     }
 
     #[tokio::test]

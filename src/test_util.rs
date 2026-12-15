@@ -107,7 +107,7 @@ pub(crate) fn snapshot_with(opts: SnapshotOpts, members: Vec<MemberInfo>) -> Dis
 /// writing a line that the other side waits for), the test fails here
 /// instead of hanging until the test harness kills it.
 pub(crate) async fn within_deadline<F: std::future::Future>(test: F) -> F::Output {
-    tokio::time::timeout(std::time::Duration::from_secs(5), test)
+    tokio::time::timeout(std::time::Duration::from_secs(1), test)
         .await
-        .expect("test did not finish within 5 s; both ends are waiting")
+        .expect("test did not finish within 1 s; both ends are waiting")
 }

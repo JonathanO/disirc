@@ -14,8 +14,10 @@ profile = "mutants"
 # fills. https://mutants.rs/build-dirs.html#gitignore
 gitignore = true
 
-# Skip doctests (none in this project, avoids discovery overhead).
-additional_cargo_test_args = ["--all-targets"]
+# Build and run only unit tests and non-ignored integration tests.
+# Avoiding --all-targets skips compiling and linking the binary and the
+# ignored e2e test suites (e2e_irc, e2e_discord) on every mutant.
+additional_cargo_test_args = ["--lib", "--test", "config"]
 
 exclude_re = [
     # next_line: replacing the whole body with a constant `Ok(Some(...))`.

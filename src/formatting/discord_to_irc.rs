@@ -101,22 +101,50 @@ fn resolve_one(inner: &str, resolver: &dyn DiscordResolver) -> Option<String> {
 /// Characters that can be backslash-escaped in Discord markdown.
 const ESCAPABLE: &[char] = &['*', '_', '~', '`', '>', '#', '-', '\\', '|'];
 
+/// The fence that opens and closes a Discord code block.
+const FENCE: &str = "```";
+
 /// A segment of Discord text: either protected code or plain text to format.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 enum Segment<'a> {
     Plain(&'a str),
     Code(&'a str),
 }
 
-/// Split `text` into plain-text and protected-code segments without using
-/// sentinel characters.
+/// One code span, as Discord reads it, with the text around it.
+struct CodeSpan<'a> {
+    /// The text before the opening delimiter.
+    before: &'a str,
+    /// Single or double backticks for inline code, or triple backticks for a block.
+    delimiter: &'static str,
+    /// The text between the delimiters.
+    code: &'a str,
+    /// The text after the closing delimiter.
+    rest: &'a str,
+}
+
+impl CodeSpan<'_> {
+    /// Byte length from the start of `before` through the closing delimiter.
+    fn len(&self) -> usize {
+        self.before.len() + self.code.len() + 2 * self.delimiter.len()
+    }
+}
+
+/// Find the first code span in `text`.
 ///
-/// Backslash-escaped backticks in plain text do not open code spans. Inside a
-/// code span, backslashes are literal.
-fn split_code_segments(text: &str) -> Vec<Segment<'_>> {
-    let mut segments = Vec::new();
+/// - A run of three or more backticks begins a block that ends at the next
+///   ` ``` `. If there is no closing ` ``` `, scanning stops and returns `None`.
+/// - A run of one or two backticks begins inline code that ends at the next
+///   run of exactly the same length, matching simple-markdown's `inlineCode`
+///   rule. A run of two with no partner of two backtracks to the next run of
+///   one, so its code starts with the second backtick. If there is no closing
+///   run, the backticks are plain text and scanning continues.
+/// - When `respect_escapes` is `true`, a backslash before an [`ESCAPABLE`]
+///   ASCII character in plain text skips both characters so `` \` `` does not
+///   open a code span. Inside a code span, backslashes are literal.
+fn next_code_span(text: &str, respect_escapes: bool) -> Option<CodeSpan<'_>> {
     let bytes = text.as_bytes();
-    let mut plain_start = 0usize;
     let mut skip_until = 0usize;
 
     for (i, ch) in text.char_indices() {
@@ -125,7 +153,8 @@ fn split_code_segments(text: &str) -> Vec<Segment<'_>> {
         }
         // Backslash followed by an escapable ASCII character in plain text:
         // skip both bytes so `\` suppresses a following `` ` `` or `\`.
-        if let Some(after_bs) = text[i..].strip_prefix('\\')
+        if respect_escapes
+            && let Some(after_bs) = text[i..].strip_prefix('\\')
             && let Some(next_ch) = after_bs.chars().next()
             && ESCAPABLE.contains(&next_ch)
         {
@@ -133,34 +162,62 @@ fn split_code_segments(text: &str) -> Vec<Segment<'_>> {
             continue;
         }
 
-        if ch == '`' {
-            let run_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
-            let close_end = if run_len >= 3 {
-                // Fenced code block delimiter ` ``` `: match next ` ``` `.
-                text[i + 3..].find("```").map(|rel| i + 3 + rel + 3)
-            } else {
-                // Inline code span of exact length 1 or 2: match exact run.
-                find_exact_backtick_run(&text[i + run_len..], run_len)
-                    .map(|rel| i + run_len + rel + run_len)
-            };
+        if ch != '`' {
+            continue;
+        }
 
-            if let Some(end) = close_end {
-                if plain_start < i {
-                    segments.push(Segment::Plain(&text[plain_start..i]));
-                }
-                segments.push(Segment::Code(&text[i..end]));
-                skip_until = end;
-                plain_start = end;
-            } else {
-                // Unclosed backtick run: leave it as plain text and keep scanning
-                // so later code spans are still protected.
-                skip_until = i + run_len.min(3);
+        let run_len = bytes[i..].iter().take_while(|&&b| b == b'`').count();
+        if run_len >= FENCE.len() {
+            let (code, rest) = text[i + FENCE.len()..].split_once(FENCE)?;
+            return Some(CodeSpan {
+                before: &text[..i],
+                delimiter: FENCE,
+                code,
+                rest,
+            });
+        }
+
+        // simple-markdown's `inlineCode` regex backtracks: a run of two with
+        // no partner of two can still open a span of one whose code starts
+        // with the second backtick.
+        for delimiter in ["``", "`"] {
+            let len = delimiter.len();
+            if len > run_len {
+                continue;
+            }
+            if let Some(rel) = find_exact_backtick_run(&text[i + run_len..], len) {
+                let close = i + run_len + rel;
+                return Some(CodeSpan {
+                    before: &text[..i],
+                    delimiter,
+                    code: &text[i + len..close],
+                    rest: &text[close + len..],
+                });
             }
         }
+        skip_until = i + run_len;
     }
 
-    if plain_start < text.len() {
-        segments.push(Segment::Plain(&text[plain_start..]));
+    None
+}
+
+/// Split `text` into plain-text and protected-code segments using
+/// [`next_code_span`].
+#[cfg(test)]
+fn split_code_segments(text: &str) -> Vec<Segment<'_>> {
+    let mut segments = Vec::new();
+    let mut remaining = text;
+
+    while let Some(span) = next_code_span(remaining, true) {
+        if !span.before.is_empty() {
+            segments.push(Segment::Plain(span.before));
+        }
+        segments.push(Segment::Code(&remaining[span.before.len()..span.len()]));
+        remaining = span.rest;
+    }
+
+    if !remaining.is_empty() {
+        segments.push(Segment::Plain(remaining));
     }
 
     segments
@@ -197,6 +254,7 @@ pub(crate) fn markdown_to_irc(text: &str) -> String {
 /// markdown inside code are never altered. Resolved mention/emoji text is
 /// marked literal so special characters inside usernames or emoji names are
 /// never re-parsed as markdown.
+#[cfg(test)]
 fn format_discord_text(text: &str, resolver: Option<&dyn DiscordResolver>) -> String {
     let mut out = String::with_capacity(text.len());
     for seg in split_code_segments(text) {
@@ -392,25 +450,16 @@ const MAX_LINE_BYTES: usize = 400;
 /// Code block continuation prefix.
 const CODE_CONTINUATION: &str = "\x02>\x02 ";
 
-/// Split a formatted message into IRC `PRIVMSG` lines.
-///
-/// Handles:
-/// - Newline normalization and stripping NUL / `\x01` (CTCP)
-/// - Code block continuation prefixing (single-line and multi-line)
-/// - Max-line truncation (`MAX_LINES` content lines + optional summary line)
-/// - Length splitting at grapheme-safe word boundaries
-#[must_use]
-pub(crate) fn split_for_irc(text: &str) -> Vec<String> {
-    // Normalize newlines and remove NUL and CTCP (\x01) delimiters.
-    let text = text
-        .replace("\r\n", "\n")
+/// Normalize newlines and remove NUL and CTCP (`\x01`) delimiters.
+fn normalize_irc_input(text: &str) -> String {
+    text.replace("\r\n", "\n")
         .replace('\r', "\n")
-        .replace(['\0', '\x01'], "");
+        .replace(['\0', '\x01'], "")
+}
 
-    // Process code blocks: first line as-is, rest with continuation prefix
-    let lines = split_code_blocks(&text);
-
-    // Apply max-line limit
+/// Apply the per-message line limit (`MAX_LINES`) and per-line byte limit
+/// (`MAX_LINE_BYTES`).
+fn apply_line_and_length_limits(lines: Vec<String>) -> Vec<String> {
     let truncated = if lines.len() > MAX_LINES {
         let extra = lines.len() - MAX_LINES;
         let mut kept: Vec<String> = lines.into_iter().take(MAX_LINES).collect();
@@ -420,7 +469,6 @@ pub(crate) fn split_for_irc(text: &str) -> Vec<String> {
         lines
     };
 
-    // Split long lines at word boundaries
     let mut result = Vec::new();
     for line in truncated {
         if line.len() <= MAX_LINE_BYTES {
@@ -433,62 +481,203 @@ pub(crate) fn split_for_irc(text: &str) -> Vec<String> {
     result
 }
 
-/// Process code blocks: first non-empty line as-is, subsequent lines get
-/// continuation prefix.
-fn split_code_blocks(text: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut in_code_block = false;
-    let mut first_line_of_block = true;
+/// Split a formatted message into IRC `PRIVMSG` lines.
+///
+/// Handles:
+/// - Newline normalization and stripping NUL / `\x01` (CTCP)
+/// - Code block continuation prefixing (see Spec 05 "Code block fences")
+/// - Max-line truncation (`MAX_LINES` content lines + optional summary line)
+/// - Length splitting at grapheme-safe word boundaries
+#[cfg(test)]
+#[must_use]
+pub(crate) fn split_for_irc(text: &str) -> Vec<String> {
+    let text = normalize_irc_input(text);
+    let lines = split_code_blocks(&text);
+    apply_line_and_length_limits(lines)
+}
 
-    for line in text.split('\n') {
-        if in_code_block {
-            if let Some(after_close) = line.strip_prefix("```") {
-                in_code_block = false;
-                first_line_of_block = true;
-                if !after_close.is_empty() {
-                    lines.push(after_close.to_string());
-                }
-                continue;
-            }
-            if let Some(before_close) = line.strip_suffix("```") {
-                if first_line_of_block {
-                    lines.push(before_close.to_string());
-                } else {
-                    lines.push(format!("{CODE_CONTINUATION}{before_close}"));
-                }
-                in_code_block = false;
-                first_line_of_block = true;
-                continue;
-            }
-            if line.is_empty() {
-                continue;
-            }
-            if first_line_of_block {
-                lines.push(line.to_string());
-                first_line_of_block = false;
+/// Process code blocks without markdown/mention conversion (used by tests and
+/// `split_for_irc`).
+#[cfg(test)]
+fn split_code_blocks(text: &str) -> Vec<String> {
+    format_and_split_code_blocks(text, None, false)
+}
+
+/// Format plain segments (when `format_plain` is `true`) and split into IRC
+/// lines using [`next_code_span`].
+///
+/// Using one scan for both markdown protection and code-block splitting ensures
+/// both always agree on where every span begins and ends, without needing PUA
+/// sentinel characters for escaped backticks.
+fn format_and_split_code_blocks(
+    text: &str,
+    resolver: Option<&dyn DiscordResolver>,
+    format_plain: bool,
+) -> Vec<String> {
+    let mut out = CodeBlockLines::default();
+    let mut remaining = text;
+    let mut at_line_start = true;
+    let mut buf = String::new();
+
+    while let Some(span) = next_code_span(remaining, format_plain) {
+        if span.delimiter == FENCE && span.code.contains('\n') {
+            // Drop whitespace next to the fences, but only on the fence lines.
+            let before = span.before.trim_end_matches(is_inline_space);
+            if format_plain {
+                buf.clear();
+                format_plain_segment(before, resolver, &mut buf);
+                out.push_text(&buf);
             } else {
-                lines.push(format!("{CODE_CONTINUATION}{line}"));
+                out.push_text(before);
             }
+            out.end_line();
+            out.push_block(span.code);
+            remaining = span.rest.trim_start_matches(is_inline_space);
         } else {
-            if let Some(after_open) = line.strip_prefix("```") {
-                if let Some(inner) = after_open.strip_suffix("```") {
-                    // Single-line code block: ```content```
-                    if !inner.is_empty() {
-                        lines.push(inner.to_string());
-                    }
-                } else {
-                    in_code_block = true;
-                    first_line_of_block = true;
-                }
-                continue;
+            // Inline code, or a block on one line: keep verbatim with backticks.
+            if format_plain {
+                buf.clear();
+                format_plain_segment(span.before, resolver, &mut buf);
+                out.push_text(&buf);
+                out.push_text(&remaining[span.before.len()..span.len()]);
+            } else {
+                out.push_text(&remaining[..span.len()]);
             }
-            if !line.is_empty() {
-                lines.push(line.to_string());
+            remaining = span.rest;
+        }
+        at_line_start = false;
+    }
+
+    out.push_unclosed_tail(remaining, at_line_start, resolver, format_plain);
+    out.end_line();
+    out.lines
+}
+
+/// The lines that [`format_and_split_code_blocks`] builds.
+#[derive(Default)]
+struct CodeBlockLines {
+    lines: Vec<String>,
+    /// The normal line that is not complete yet.
+    line: String,
+}
+
+impl CodeBlockLines {
+    /// Add normal text. Each line break in it ends the current line.
+    fn push_text(&mut self, text: &str) {
+        let mut pieces = text.split('\n');
+        if let Some(first) = pieces.next() {
+            self.line.push_str(first);
+        }
+        for piece in pieces {
+            self.end_line();
+            self.line.push_str(piece);
+        }
+    }
+
+    /// End the current normal line. An empty line is not sent.
+    fn end_line(&mut self) {
+        let line = std::mem::take(&mut self.line);
+        if !line.is_empty() {
+            self.lines.push(line);
+        }
+    }
+
+    /// Push the code of a block that has a line break. The text on the
+    /// opening fence line is dropped if it is empty or a language tag. The
+    /// text on the closing fence line is dropped if it is only whitespace.
+    fn push_block(&mut self, code: &str) {
+        let mut pieces: Vec<&str> = code.split('\n').collect();
+        let last = pieces.pop().filter(|last| !last.trim().is_empty());
+        let mut pieces = pieces.into_iter();
+        let first = pieces
+            .next()
+            .filter(|first| !is_fence_info(first.trim_end()));
+        self.push_code_lines(first.into_iter().chain(pieces).chain(last));
+    }
+
+    /// Push the code lines of one block: the first non-empty line as-is, later
+    /// non-empty lines with the continuation prefix.
+    fn push_code_lines<'a>(&mut self, code: impl IntoIterator<Item = &'a str>) {
+        for (i, line) in code.into_iter().filter(|l| !l.is_empty()).enumerate() {
+            if i == 0 {
+                self.lines.push(line.to_string());
+            } else {
+                self.lines.push(format!("{CODE_CONTINUATION}{line}"));
             }
         }
     }
 
-    lines
+    /// Push the text after the last span that closes. Code-span protection
+    /// protects none of it, and a fence at the start of a source line in this
+    /// text still opens a block to the end of the message. `at_line_start`
+    /// says whether `text` begins at the start of a source line.
+    fn push_unclosed_tail(
+        &mut self,
+        text: &str,
+        at_line_start: bool,
+        resolver: Option<&dyn DiscordResolver>,
+        format_plain: bool,
+    ) {
+        let fence_pos = find_line_start_fence(text, at_line_start);
+        match fence_pos {
+            None => {
+                if format_plain {
+                    let mut buf = String::with_capacity(text.len());
+                    format_plain_segment(text, resolver, &mut buf);
+                    self.push_text(&buf);
+                } else {
+                    self.push_text(text);
+                }
+            }
+            Some(pos) => {
+                let before = &text[..pos];
+                if format_plain {
+                    let mut buf = String::with_capacity(before.len());
+                    format_plain_segment(before, resolver, &mut buf);
+                    self.push_text(&buf);
+                } else {
+                    self.push_text(before);
+                }
+                self.end_line();
+
+                let after_fence = &text[pos + FENCE.len()..];
+                let formatted;
+                let block_src = if format_plain {
+                    let mut buf = String::with_capacity(after_fence.len());
+                    format_plain_segment(after_fence, resolver, &mut buf);
+                    formatted = buf;
+                    formatted.as_str()
+                } else {
+                    after_fence
+                };
+                let mut pieces = block_src.split('\n');
+                let first = pieces.next().filter(|rest| !is_fence_info(rest.trim_end()));
+                self.push_code_lines(first.into_iter().chain(pieces));
+            }
+        }
+    }
+}
+
+/// Find the byte offset of the first ` ``` ` that begins at a source line start.
+fn find_line_start_fence(text: &str, at_line_start: bool) -> Option<usize> {
+    if at_line_start && text.starts_with(FENCE) {
+        return Some(0);
+    }
+    text.match_indices('\n')
+        .map(|(nl, _)| nl + 1)
+        .find(|&line_start| text[line_start..].starts_with(FENCE))
+}
+
+/// True for whitespace that does not end a line.
+fn is_inline_space(c: char) -> bool {
+    c.is_whitespace() && c != '\n'
+}
+
+/// True if the text after an opening fence carries no code: it is empty,
+/// or it is one language tag such as `rust` or `c++`.
+fn is_fence_info(rest: &str) -> bool {
+    rest.chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '+' | '-' | '.' | '#'))
 }
 
 /// Find the byte offset of the last standalone ASCII space grapheme cluster
@@ -583,8 +772,9 @@ fn split_long_line(line: &str, max_bytes: usize) -> Vec<String> {
 /// Returns a list of lines to send as separate `PRIVMSG` messages.
 #[must_use]
 pub(crate) fn discord_to_irc(text: &str, resolver: &dyn DiscordResolver) -> Vec<String> {
-    let formatted = format_discord_text(text, Some(resolver));
-    split_for_irc(&formatted)
+    let normalized = normalize_irc_input(text);
+    let lines = format_and_split_code_blocks(&normalized, Some(resolver), true);
+    apply_line_and_length_limits(lines)
 }
 
 // ---------------------------------------------------------------------------
@@ -1199,6 +1389,187 @@ mod tests {
     }
 
     #[test]
+    fn code_on_the_opening_fence_line_is_the_first_code_line() {
+        let text = "```fn main() {\n    run();\n}\n```";
+        assert_eq!(
+            split_for_irc(text),
+            vec!["fn main() {", "\x02>\x02     run();", "\x02>\x02 }"]
+        );
+    }
+
+    #[test]
+    fn language_tag_with_symbols_is_dropped() {
+        assert_eq!(split_for_irc("```c++\nint x;\n```"), vec!["int x;"]);
+    }
+
+    #[test]
+    fn text_after_the_closing_fence_is_a_normal_line() {
+        let text = "```\ncode\n``` see above";
+        assert_eq!(split_for_irc(text), vec!["code", "see above"]);
+    }
+
+    #[test]
+    fn closing_fence_at_the_end_of_a_code_line_closes_the_block() {
+        let text = "```\nlet x = 1;\nx += 1;```\nafter";
+        assert_eq!(
+            split_for_irc(text),
+            vec!["let x = 1;", "\x02>\x02 x += 1;", "after"]
+        );
+    }
+
+    #[test]
+    fn one_line_block_at_line_start_is_kept_and_opens_no_block() {
+        let text = "```ls -la``` then run\nnext";
+        assert_eq!(split_for_irc(text), vec!["```ls -la``` then run", "next"]);
+    }
+
+    #[test]
+    fn block_after_a_one_line_block_on_the_same_line() {
+        let text = "```a``` b ```\ncode\n```\nafter\nmore";
+        assert_eq!(
+            split_for_irc(text),
+            vec!["```a``` b", "code", "after", "more"]
+        );
+    }
+
+    #[test]
+    fn fence_in_the_middle_of_a_line_opens_a_block() {
+        let text = "see ```\ncode\nmore code\n```\nafter";
+        assert_eq!(
+            split_for_irc(text),
+            vec!["see", "code", "\x02>\x02 more code", "after"]
+        );
+    }
+
+    #[test]
+    fn whitespace_after_a_fence_is_not_a_code_line() {
+        assert_eq!(split_for_irc("``` \ncode\n  ```"), vec!["code"]);
+        assert_eq!(split_for_irc("```rust \ncode\n```"), vec!["code"]);
+    }
+
+    #[test]
+    fn three_backticks_in_inline_code_open_no_block() {
+        let text = "use `` ``` `` to start a block\nok\nthanks";
+        assert_eq!(
+            split_for_irc(text),
+            vec!["use `` ``` `` to start a block", "ok", "thanks"]
+        );
+        assert_eq!(split_for_irc("`a```b`\nx\ny"), vec!["`a```b`", "x", "y"]);
+    }
+
+    /// An unpaired backtick (here an apostrophe) is plain text. It must not
+    /// pair with the first backtick of a later fence.
+    #[test]
+    fn unpaired_backtick_before_a_block_is_plain_text() {
+        let text = "I don`t get this:\n```\nfoo\nbar\n```\nany ideas?";
+        assert_eq!(
+            split_for_irc(text),
+            vec!["I don`t get this:", "foo", "\x02>\x02 bar", "any ideas?"]
+        );
+        // The protection agrees, so no formatting applies inside the block.
+        let text = "I don`t get it:\n```\n**foo**\n```";
+        assert_eq!(markdown_to_irc(text), text);
+        // An unclosed double-backtick run at a non-zero offset must skip only
+        // its own two bytes, not jump past a following code block.
+        let double = "hello `` ```\n**raw**\nline2\n```";
+        assert_eq!(
+            discord_to_irc(double, &StubResolver),
+            vec!["hello ``", "**raw**", "\x02>\x02 line2"]
+        );
+    }
+
+    /// Inline code ends at a run of the same length (simple-markdown's
+    /// `inlineCode` rule), so a double-backtick span can hold one backtick.
+    #[test]
+    fn inline_code_ends_at_a_run_of_the_same_length() {
+        assert_eq!(extract_code_spans("a ``x ` y`` **b**"), vec!["``x ` y``"]);
+        assert_eq!(
+            markdown_to_irc("a ``x ` *y*`` **b**"),
+            "a ``x ` *y*`` \x02b\x02"
+        );
+    }
+
+    /// A run of two backticks with no partner of two ends at the next single
+    /// backtick, because simple-markdown's regex backtracks.
+    #[test]
+    fn double_backtick_with_no_partner_ends_at_a_single_backtick() {
+        assert_eq!(extract_code_spans("``*`*```"), vec!["``*`"]);
+        assert_eq!(markdown_to_irc("``*`*```"), "``*`*```");
+    }
+
+    /// In the text after an unclosed fence, only a fence at the start of a
+    /// source line opens a block. A fence after a closing fence on the same
+    /// line is plain text.
+    #[test]
+    fn unclosed_fence_after_a_closing_fence_is_plain_text() {
+        let text = "```\na\n```  ```\nb\nc";
+        assert_eq!(split_for_irc(text), vec!["a", "```", "b", "c"]);
+    }
+
+    /// Four backticks: the fence is the first three, as in code-span
+    /// protection, so a backtick is left on each fence line.
+    #[test]
+    fn four_backticks_read_as_a_fence_and_a_backtick() {
+        assert_eq!(
+            split_for_irc("````\ncode\n````"),
+            vec!["`", "\x02>\x02 code", "`"]
+        );
+    }
+
+    #[test]
+    fn whitespace_on_fence_lines_does_not_touch_other_lines() {
+        let text = "x  \n ```\ncode\n``` \n  y `z`";
+        assert_eq!(split_for_irc(text), vec!["x  ", "code", "  y `z`"]);
+    }
+
+    /// The length split measures the unescaped characters.
+    #[test]
+    fn escaped_characters_do_not_make_lines_split_early() {
+        let text = format!("{}x\\*", "ab ".repeat(132));
+        let lines = discord_to_irc(&text, &StubResolver);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].len(), 398);
+        let stars = discord_to_irc(&"\\*".repeat(200), &StubResolver);
+        assert_eq!(stars, vec!["*".repeat(200)]);
+    }
+
+    /// An escaped backtick in plain text is not a fence.
+    #[test]
+    fn escaped_backticks_are_not_a_fence() {
+        assert_eq!(
+            discord_to_irc("\\`\\`\\`rust\ncode", &StubResolver),
+            vec!["```rust", "code"]
+        );
+        assert_eq!(
+            discord_to_irc("Use \\`\\`\\` here\nafter\nmore", &StubResolver),
+            vec!["Use ``` here", "after", "more"]
+        );
+        assert_eq!(
+            discord_to_irc("before\n\\`\\`\\`rust\ncode\nmore", &StubResolver),
+            vec!["before", "```rust", "code", "more"]
+        );
+    }
+
+    #[test]
+    fn discord_to_irc_formats_plain_text_around_code_blocks_and_unclosed_tail() {
+        let text = "**before** ```rust\n**raw**\nline2\n``` *after*";
+        assert_eq!(
+            discord_to_irc(text, &StubResolver),
+            vec![
+                "\x02before\x02",
+                "**raw**",
+                "\x02>\x02 line2",
+                "\x1dafter\x1d"
+            ]
+        );
+        let unclosed = "**intro**\n```rust\n*body*\nline2";
+        assert_eq!(
+            discord_to_irc(unclosed, &StubResolver),
+            vec!["\x02intro\x02", "\x1dbody\x1d", "\x02>\x02 line2"]
+        );
+    }
+
+    #[test]
     fn replace_paired_marker_empty_inner() {
         let r = markdown_to_irc("****");
         assert_eq!(r, "****");
@@ -1382,8 +1753,180 @@ mod tests {
         let cleaned = text.replace(['\0', '\x01'], "");
         let only_fences = cleaned
             .split(['\r', '\n'])
-            .all(|l| l.trim().is_empty() || l.starts_with("```"));
+            .all(|l| l.trim().is_empty() || l.trim_start().starts_with("```"));
         assert!(!lines.is_empty() || only_fences);
+    }
+
+    /// Text on a fence line is code or normal text, so it reaches the
+    /// output. Only fences, a language tag right after an opening fence, and
+    /// whitespace on the fence lines are dropped.
+    #[hegel::test]
+    fn split_code_blocks_keeps_text_on_fence_lines(tc: TestCase) {
+        type Expected = (bool, Vec<String>);
+
+        fn code_line(expected: &mut Vec<Expected>, block_has_line: &mut bool, words: Vec<String>) {
+            expected.push((*block_has_line, words));
+            *block_has_line = true;
+        }
+
+        let mut counter = 0;
+        let mut tick_used = false;
+        let mut in_block = false;
+        let mut block_has_line = false;
+        let mut opened_mid_line: Option<(usize, bool)> = None;
+        let mut input = Vec::new();
+        let mut expected: Vec<Expected> = Vec::new();
+        let parts = tc.draw(gs::integers::<usize>().min_value(1).max_value(12));
+        for _ in 0..parts {
+            let word_count = tc.draw(gs::integers::<usize>().min_value(1).max_value(3));
+            let words: Vec<String> = (0..word_count)
+                .map(|_| {
+                    counter += 1;
+                    let pattern = if !tick_used && tc.draw(gs::booleans()) {
+                        tick_used = true;
+                        "[a-z]{1,3}`[a-z]{1,3}"
+                    } else {
+                        "[a-z]{1,6}"
+                    };
+                    format!("{}{counter}", tc.draw(gs::from_regex(pattern)))
+                })
+                .collect();
+            let text = words.join(" ");
+            let line = match (tc.draw(gs::integers::<u8>().max_value(4)), in_block) {
+                (0, true) => {
+                    code_line(&mut expected, &mut block_has_line, words);
+                    text
+                }
+                (0, false) => {
+                    expected.push((false, words));
+                    text
+                }
+                (1, false) => {
+                    in_block = true;
+                    block_has_line = false;
+                    opened_mid_line = None;
+                    let tag = tc.draw(gs::from_regex(r"[A-Za-z0-9_+.#-]{0,6}[ \t]{0,2}"));
+                    format!("```{tag}")
+                }
+                (1, true) => {
+                    let space = tc.draw(gs::from_regex(r"[ \t]{0,2}"));
+                    if tc.draw(gs::booleans()) {
+                        block_has_line = false;
+                        opened_mid_line = Some((expected.len(), true));
+                        format!("{space}```{space}```")
+                    } else {
+                        in_block = false;
+                        format!("{space}```{space}")
+                    }
+                }
+                (2, false) => {
+                    in_block = true;
+                    block_has_line = false;
+                    opened_mid_line = None;
+                    code_line(&mut expected, &mut block_has_line, words);
+                    format!("``` {text}")
+                }
+                (2, true) => {
+                    in_block = false;
+                    expected.push((false, words));
+                    format!("``` {text}")
+                }
+                (3, false) => {
+                    expected.push((false, words));
+                    format!("```{text}```")
+                }
+                (3, true) => {
+                    in_block = false;
+                    code_line(&mut expected, &mut block_has_line, words);
+                    format!("{text}```")
+                }
+                (_, false) => {
+                    expected.push((false, words));
+                    in_block = true;
+                    block_has_line = false;
+                    opened_mid_line = Some((expected.len(), false));
+                    format!("{text} ```")
+                }
+                (_, true) => {
+                    expected.push((false, words));
+                    block_has_line = false;
+                    opened_mid_line = Some((expected.len(), false));
+                    format!("```{text} ```")
+                }
+            };
+            input.push(line);
+        }
+        if in_block && let Some((first, fence_line)) = opened_mid_line {
+            for line in &mut expected[first..] {
+                line.0 = false;
+            }
+            if fence_line {
+                expected.insert(first, (false, Vec::new()));
+            }
+        }
+        let input = input.join("\n");
+
+        let output = split_code_blocks(&input);
+        let actual: Vec<Expected> = output
+            .iter()
+            .map(|line| {
+                let (prefixed, body) = match line.strip_prefix(CODE_CONTINUATION) {
+                    Some(body) => (true, body),
+                    None => (false, line.as_str()),
+                };
+                let words = body
+                    .split_whitespace()
+                    .map(|t| t.trim_matches('`'))
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                (prefixed, words)
+            })
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "(prefix, words) per line.\n  input: {input:?}\n  output: {output:?}"
+        );
+    }
+
+    /// A line outside every code block, as `next_code_span` reads the blocks,
+    /// reaches IRC unchanged and without the code prefix.
+    #[hegel::test]
+    fn split_code_blocks_keeps_lines_outside_blocks(tc: TestCase) {
+        let text = tc.draw(gs::from_regex("[`a \n]{0,60}"));
+
+        let mut blocks = Vec::new();
+        let mut scanned_end = 0;
+        let mut remaining = text.as_str();
+        while let Some(span) = next_code_span(remaining, false) {
+            if span.delimiter == FENCE && span.code.contains('\n') {
+                blocks.push(scanned_end + span.before.len()..scanned_end + span.len());
+            }
+            scanned_end += span.len();
+            remaining = span.rest;
+        }
+
+        let mut expected = Vec::new();
+        let mut line_start = 0;
+        for line in text.split('\n') {
+            let line_end = line_start + line.len();
+            let in_block = blocks
+                .iter()
+                .any(|block| block.start < line_end && line_start < block.end);
+            if !line.is_empty() && !in_block && line_end <= scanned_end {
+                expected.push(line);
+            }
+            line_start = line_end + 1;
+        }
+
+        let output = split_code_blocks(&text);
+        let mut rest = output.iter();
+        for line in &expected {
+            assert!(
+                rest.any(|out| out == line),
+                "line {line:?} changed or lost.\n  input: {text:?}\n  output: {output:?}"
+            );
+        }
     }
 
     /// Every line from `split_for_irc` must respect `MAX_LINE_BYTES`,
@@ -1503,10 +2046,6 @@ mod tests {
         assert_eq!(markdown_to_irc("`\\*`"), "`\\*`");
         assert_eq!(markdown_to_irc("`foo\\` **bar**"), "`foo\\` \x02bar\x02");
         assert_eq!(markdown_to_irc("``**bold**``"), "``**bold**``");
-        assert_eq!(
-            markdown_to_irc("```unclosed `**bold**`"),
-            "```unclosed `**bold**`"
-        );
     }
 
     #[test]
@@ -1517,7 +2056,10 @@ mod tests {
 
     #[test]
     fn single_line_code_block_and_ctcp_strip() {
-        assert_eq!(split_for_irc("```hello world```"), vec!["hello world"]);
+        assert_eq!(
+            split_for_irc("```hello world```"),
+            vec!["```hello world```"]
+        );
         assert_eq!(split_for_irc("```\n\ncode\n```"), vec!["code"]);
         assert_eq!(
             discord_to_irc("\x01VERSION\x01", &StubResolver),

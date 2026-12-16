@@ -22,12 +22,12 @@ At the **start** of every session:
 
 At the **start of each new implementation task** (new spec, new module, new bug fix), re-read the relevant spec and the **Spec-driven development workflow** and **Done means** sections of this file before writing any code.
 
-Update `TODO.md` and the relevant `specs/<spec>/TODO.md` **immediately** whenever:
-- A task is completed
-- A new task is identified
-- A task's status changes (blocked, deferred, etc.)
-
-Do not batch `TODO.md` updates to the end of a session — update them in place as work happens so the files always reflect reality.
+Rules for `TODO.md`:
+- Track only open work: unfinished tasks, unfixed bugs, deferred items, pending upgrades, and future feature ideas.
+- Never add an item for work finished in the same pull request.
+- Delete an item when a pull request finishes it. Do not change `- [ ]` to `- [x]` and keep it.
+- Never record test runs, test counts, mutation run summaries, or session logs in `TODO.md`. Keep completed history in `git log` and pull requests.
+- Update `TODO.md` only when a pull request leaves new open work behind or finishes an existing item.
 
 ## General coding principles
 
@@ -74,7 +74,7 @@ Do not simplify them.
 
 ## Spec-driven development workflow
 
-1. **Specs live in `specs/<name>/spec.md`**. Before implementing any feature, read the relevant spec file(s). Each spec directory also contains a `TODO.md` tracking tasks for that spec.
+1. **Specs live in `specs/<name>/spec.md`**. Before implementing any feature, read the relevant spec file(s).
 2. **No spec = no implementation**. If a feature has no spec, write or extend the spec first, get it reviewed, then implement.
 3. **Update `SPECS.md`** when a spec moves from Pending → In Progress → Implemented.
 
@@ -111,12 +111,11 @@ src/                    — implementation (see LAYOUT.md for per-module detail)
   discord/              — Discord Gateway handler, webhook sender, event/command types
 specs/                  — behavioral specs (source of truth)
   <name>/spec.md        — the spec itself
-  <name>/TODO.md        — per-spec task list
 research/               — research notes, protocol analysis, prior art (source material for specs)
 tests/                  — integration tests
 config.example.toml     — example config with dummy values (copy to config.toml)
-SPECS.md                — spec implementation status tracker (links to per-spec dirs)
-TODO.md                 — high-level status index (links to per-spec TODOs)
+SPECS.md                — spec implementation status tracker
+TODO.md                 — open tasks, unfixed bugs, and deferred items
 deny.toml               — cargo-deny configuration
 hegel.toml              — Hegel property-test settings (case counts per profile)
 ```
@@ -190,7 +189,7 @@ On a local machine, limit the memory of each process. A mutant can make a loop r
 - `MALLOC_ARENA_MAX=2` is required. Without it, glibc reserves 64 MB of address space for each thread, and the tests fail with "failed to spawn thread".
 - CI does not use this limit. If a CI runner "lost communication with the server" during a mutation run, look for a new runaway loop.
 
-Zero surviving mutants that represent real test gaps. Equivalent mutants and integration-only survivors (e.g., thin shims that require live network context, non-deterministic clock functions, async event loops) must be documented in the spec's `TODO.md` with a brief justification for each category. If a mutant survives and is not equivalent, either fix the test gap or update the spec to explicitly exclude that case.
+Zero surviving mutants that represent real test gaps. Equivalent mutants and integration-only survivors (e.g., thin shims that require live network context, non-deterministic clock functions, async event loops) must be excluded with a brief justification next to `#[mutants::skip]` in code or next to `exclude_re` in `.cargo/mutants.toml`. If a mutant survives and is not equivalent, either fix the test gap or update the spec to explicitly exclude that case.
 
 ### Excluding equivalent mutants
 

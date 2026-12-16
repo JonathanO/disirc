@@ -147,7 +147,7 @@ HEGEL_DEFAULT_PROFILE=mutants cargo mutants
 - **unviable** — the mutation did not compile (neutral)
 - **missed** — no test caught the mutation (potential test gap)
 
-Missed mutants should be investigated. If they represent real test gaps, write tests to catch them. If they are equivalent mutants (e.g., noop shims, non-deterministic clock functions, integration-only async loops), document them in the relevant `specs/<name>/TODO.md`.
+Missed mutants should be investigated. If they represent real test gaps, write tests to catch them. If they are equivalent mutants (e.g., thin shims, non-deterministic clock functions, integration-only async loops), exclude them with a justification next to `#[mutants::skip]` in code or next to `exclude_re` in `.cargo/mutants.toml`.
 
 ### Closing out a spec
 

@@ -287,16 +287,14 @@ pub(crate) fn translate_outbound(
             timestamp,
         } => {
             let tags = if mtags_active {
-                timestamp
-                    .map(|t| {
-                        vec![(
-                            "time".to_owned(),
-                            // Spec 05: `YYYY-MM-DDTHH:MM:SS.mmmZ`. The `.3`
-                            // precision truncates to milliseconds.
-                            Some(format!("{t:.3}")),
-                        )]
-                    })
-                    .unwrap_or_default()
+                timestamp.map_or_default(|t| {
+                    vec![(
+                        "time".to_owned(),
+                        // Spec 05: `YYYY-MM-DDTHH:MM:SS.mmmZ`. The `.3`
+                        // precision truncates to milliseconds.
+                        Some(format!("{t:.3}")),
+                    )]
+                })
             } else {
                 vec![]
             };

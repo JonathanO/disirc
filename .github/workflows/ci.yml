@@ -1,5 +1,8 @@
 name: CI
 
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -28,9 +31,12 @@ jobs:
       - name: Format
         run: cargo fmt --check
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: taiki-e/install-action@v2
         with:
-          command: check bans licenses sources
+          tool: cargo-deny
+
+      - name: Deny (bans, licenses, sources)
+        run: cargo deny check bans licenses sources
 
   # A new advisory can appear at any time, with no change in this repository.
   # It fails only the weekly scheduled run. On pushes and pull requests, the
@@ -42,10 +48,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: EmbarkStudios/cargo-deny-action@v2
-        continue-on-error: ${{ github.event_name != 'schedule' }}
+      - name: Install toolchain
+        run: rustup toolchain install
+
+      - uses: taiki-e/install-action@v2
         with:
-          command: check advisories
+          tool: cargo-deny
+
+      - name: Check advisories
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        run: cargo deny check advisories
 
   test:
     name: Test (clippy, unit, integration)

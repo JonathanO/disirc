@@ -624,7 +624,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -850,9 +850,9 @@ checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
 name = "hegeltest"
-version = "0.54.8"
+version = "0.54.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0736666c914ab8f42b26a314eaacfec3f67c31193a5bf8ad4b4387a1f4dd616a"
+checksum = "3eb5cff2a5a372a63f2e7250ca51cbe838a5ecec56d55c53a8a4e105b2f884f8"
 dependencies = [
  "hegeltest-c",
  "hegeltest-macros",
@@ -861,9 +861,9 @@ dependencies = [
 
 [[package]]
 name = "hegeltest-c"
-version = "0.53.8"
+version = "0.53.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f88ed9b220abe00e5f27809619a321efefc6420a00bc0b7769f9877a0c71855"
+checksum = "739de62731accab12ad232d54da26b6bbe4465a0ab173a777e8b60b1b415ab7f"
 dependencies = [
  "dashu-int",
  "hashbrown 0.17.2",
@@ -881,9 +881,9 @@ dependencies = [
 
 [[package]]
 name = "hegeltest-macros"
-version = "0.54.8"
+version = "0.54.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b911ba8459a588cdd22b3c7f98055ed67d482951ada9bee91063feedbb080510"
+checksum = "e5143b52810422c9ca923579154f35b0b0e8bfa1e7dda53257a1644ab0ef6018"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1888,7 +1888,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2141,7 +2141,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2214,7 +2214,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2681,7 +2681,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

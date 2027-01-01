@@ -11,7 +11,7 @@ authors = ["Jonathan Oddy"]
 hegeltest = { version = "0.54.0", features = ["static-engine"] }
 reqwest = { version = "0.13", features = ["json"] }
 tempfile = "3"
-testcontainers = "0.28"
+testcontainers = "0.29"
 tokio = { version = "1", features = ["test-util"] }
 tracing-test = "0.2"
 wiremock = "0.6"
